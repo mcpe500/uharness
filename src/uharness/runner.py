@@ -65,8 +65,8 @@ class SessionRunner:
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "512", "--memory", "3g", "--cpus", "1.5",
             "--tmpfs", "/tmp:rw,size=512m",
-            "--volume", f"{workspace}:/workspace:rw",
-            "--volume", f"{codex_home}:/home/codex:rw",
+            "--volume", f"{workspace.resolve()}:/workspace:rw",
+            "--volume", f"{codex_home.resolve()}:/home/codex:rw",
             "--env", "CODEX_HOME=/home/codex",
             "--env", "UHARNESS_INTERNAL_TOKEN",
             "--workdir", "/workspace",
@@ -249,6 +249,5 @@ class SessionRunner:
         if binary_skipped:
             summary["unpublished_binary_history_files"] = binary_skipped
         with self._artifact_lock:
-            artifacts.write_json("summary.json", summary)
             artifacts.finalize(summary)
         return {"session_id": session_id, "state": state, "termination": termination, **summary}

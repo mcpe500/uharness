@@ -67,7 +67,7 @@ def _parser() -> argparse.ArgumentParser:
     stop = commands.add_parser("stop", help="Request a safe cooperative stop for an experiment")
     stop.add_argument("--experiment", required=True)
 
-    run = commands.add_parser("run", help="Start or continue an explicitly authorized campaign")
+    run = argparse.ArgumentParser(add_help=False)
     run.add_argument("--experiment", required=True)
     run.add_argument("--phase", required=True,
                      choices=["development", "smoke", "pilot", "exploratory", "main"])
@@ -89,7 +89,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--yes-i-approve-provider-usage", action="store_true")
     run.add_argument("--authorized-full-hard-task-set", action="store_true")
 
-    commands.add_parser("resume", help="Resume pending durable slots after review or interruption")
+    commands.add_parser("run", parents=[run], help="Start or continue an explicitly authorized campaign")
+    commands.add_parser("resume", parents=[run], help="Resume pending durable slots after review or interruption")
 
     publish = commands.add_parser("publish", help="Publish a consistent read-only research snapshot")
     publish.add_argument("--include-active", action="store_true")
@@ -320,6 +321,8 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     _validate_run_authorization(args, len(rows))
     replications = args.replications or int(config.get("replications", 1))
     database = _database(settings)
+    if args.command == "resume" and database.experiment(args.experiment) is None:
+        raise RuntimeError("cannot resume an experiment that does not exist")
     if database.experiment(args.experiment) is None:
         configuration = {
             "experiment_id": args.experiment,
@@ -352,6 +355,16 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         )
     elif args.phase != database.experiment(args.experiment)["phase"]:
         raise RuntimeError("phase differs from the recorded experiment configuration")
+
+    active = database.query(
+        "SELECT id FROM run_slots WHERE experiment_id=? AND state='running' LIMIT 1",
+        (args.experiment,),
+    )
+    if active:
+        raise RuntimeError(
+            "experiment has a running slot; verify the prior process and container have stopped "
+            "and review recovery before continuing"
+        )
 
     environment = RunnerEnvironment(
         provider_key=read_secret_file(args.provider_key_file),

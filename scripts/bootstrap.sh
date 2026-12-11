@@ -58,13 +58,20 @@ if ! id -nG "$(id -un)" | tr ' ' '\n' | grep -qx docker; then
   echo "  sudo usermod -aG docker ${USER}" >&2
 fi
 
-if [[ ! -f "${ZAI_API_KEY_FILE:-}" ]]; then
-  ${SUDO} install -m 600 /dev/null /run/secrets/zai_api_key
-  echo "Created an empty provider credential file. Fill /run/secrets/zai_api_key before any run." >&2
-fi
-if [[ ! -f "${EXPORT_TOKEN_FILE:-}" ]]; then
-  ${SUDO} install -m 600 /dev/null /run/secrets/export_token
-  echo "Created an empty export token file. Generate a random read-only token before export use." >&2
-fi
+for secret_path in "${ZAI_API_KEY_FILE:-/run/secrets/zai_api_key}" "${EXPORT_TOKEN_FILE:-/run/secrets/export_token}"; do
+  if [[ -L "${secret_path}" ]]; then
+    echo "Secret path must not be a symlink: ${secret_path}" >&2
+    exit 1
+  fi
+  if [[ ! -e "${secret_path}" ]]; then
+    if [[ ! -d "$(dirname "${secret_path}")" ]]; then
+      ${SUDO} install -d -m 0755 "$(dirname "${secret_path}")"
+    fi
+    ${SUDO} install -m 600 -o "${SERVICE_UID}" -g "${SERVICE_GID}" /dev/null "${secret_path}"
+    echo "Created an empty secret file: ${secret_path}. Fill it before use." >&2
+  else
+    echo "Existing secret ownership was not changed: ${secret_path}. Ensure service UID ${SERVICE_UID} can read it." >&2
+  fi
+done
 
 echo "Bootstrap preparation complete. No firewall, public listener, campaign, or provider call was started."

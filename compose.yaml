@@ -75,7 +75,7 @@ services:
     ports:
       - 127.0.0.1:${EXPORT_PORT:-8081}:8081
     networks:
-      export-internal: {}
+      export-published: {}
 
 networks:
   agent-internal:
@@ -83,9 +83,8 @@ networks:
     internal: true
   provider-egress:
     name: uharness-provider-egress
-  export-internal:
-    name: uharness-export-internal
-    internal: true
+  export-published:
+    name: uharness-export-published
 
 secrets:
   zai_api_key:

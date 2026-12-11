@@ -115,19 +115,33 @@ class Publisher:
             manifests = manifests[positions[0] + 1 :]
         return manifests[:limit]
 
-    def publish(self, include_active: bool = False) -> PublishResult:
+    def publish(
+        self, include_active: bool = False, *, allow_missing_session_manifests: bool = False
+    ) -> PublishResult:
         if include_active:
             raise NotImplementedError("active checkpoint publication is not enabled in v0.1.0")
         ensure_free_disk(self.export_root, self.min_free_disk_gib)
         sessions = self.database.published_sessions()
         artifacts: list[dict[str, Any]] = []
         session_revisions = []
+        missing_session_manifests = []
         for session in sessions:
             experiment = require_safe_component(session["experiment_id"])
             session_id = require_safe_component(session["session_id"])
             revision = session["revision"]
             base = self.artifact_root / "experiments" / experiment / "sessions" / session_id / str(revision)
             prefix = f"experiments/{experiment}/sessions/{session_id}/{revision}"
+            manifest_path = base / "manifest.json"
+            if not manifest_path.exists():
+                if not allow_missing_session_manifests:
+                    raise FileNotFoundError(
+                        f"session manifest missing: {manifest_path}; review the session or explicitly "
+                        "use --allow-missing-session-manifests to publish a partial snapshot"
+                    )
+                missing_session_manifests.append({
+                    "experiment_id": experiment, "session_id": session_id, "revision": revision,
+                })
+                continue
             for path, entry in published_revision_files(base):
                 artifacts.append({"source": path, **entry, "path": f"{prefix}/{entry['path']}"})
             session_revisions.append({"experiment_id": experiment, "session_id": session_id, "revision": revision})
@@ -139,6 +153,7 @@ class Publisher:
                 for item in artifacts
             ],
             "session_revisions": session_revisions,
+            "missing_session_manifests": missing_session_manifests,
         }
         fingerprint = sha256_bytes(canonical_bytes(logical))
         previous = self.latest()
@@ -180,12 +195,13 @@ class Publisher:
                 "parent_export_id": previous["export_id"] if previous else None,
                 "created_at": utc_now(),
                 "watermark": self.database.watermark,
-                "completeness": "final",
+                "completeness": "partial" if missing_session_manifests else "final",
                 "content_fingerprint": fingerprint,
                 "coverage": self.database.coverage(),
                 "database": files[0],
                 "files": files,
                 "session_revisions": session_revisions,
+                "missing_session_manifests": missing_session_manifests,
             }
             # The manifest is published last; latest.json changes only after verification.
             atomic_json(staging / "manifest.json", manifest)

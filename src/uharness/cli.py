@@ -94,6 +94,10 @@ def _parser() -> argparse.ArgumentParser:
 
     publish = commands.add_parser("publish", help="Publish a consistent read-only research snapshot")
     publish.add_argument("--include-active", action="store_true")
+    publish.add_argument(
+        "--allow-missing-session-manifests", action="store_true",
+        help="Publish a partial snapshot and report sessions whose manifest is missing",
+    )
     commands.add_parser("verify", help="Verify published export manifests and blobs")
 
     provider = commands.add_parser("validate-provider", help="Run an explicitly approved live provider gate")
@@ -263,9 +267,14 @@ def _validate_provider(args: argparse.Namespace, settings: Settings) -> int:
 def _publish(args: argparse.Namespace, settings: Settings) -> int:
     database = _database(settings)
     publisher = Publisher(database, settings.data_dir / "artifacts", settings.export_dir, settings.min_free_disk_gib)
-    result = publisher.publish(include_active=args.include_active)
+    result = publisher.publish(
+        include_active=args.include_active,
+        allow_missing_session_manifests=args.allow_missing_session_manifests,
+    )
     _print({"export_id": result.manifest["export_id"], "created": result.created,
             "content_fingerprint": result.manifest["content_fingerprint"],
+            "completeness": result.manifest["completeness"],
+            "missing_session_manifests": result.manifest.get("missing_session_manifests", []),
             "coverage": result.manifest["coverage"]})
     return 0
 

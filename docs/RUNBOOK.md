@@ -168,6 +168,18 @@ This command does not start by container startup. It starts only when run manual
 
 ## 9. Check, publish, and verify
 
+Publication normally stops if a finalized session has no manifest. After
+reviewing affected sessions, an operator may use
+`./scripts/uharness publish --allow-missing-session-manifests` to publish a
+partial snapshot. The SQLite snapshot still contains all experiments and
+sessions. The publication manifest lists missing session manifests explicitly;
+it does not reconstruct missing artifacts. Other artifact integrity errors
+still stop publication.
+
+The export API uses a dedicated non-internal bridge network to support its
+published port. The host port remains bound to `127.0.0.1`; containers on that
+bridge may reach the service. Recreate the service after changing Compose.
+
 ```bash
 ./scripts/uharness status --experiment bcb-nonhard-pilot-v001
 ./scripts/uharness verify

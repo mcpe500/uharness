@@ -61,8 +61,8 @@ def atomic_write(path: Path, data: bytes, *, overwrite: bool = False, mode: int 
         temporary.unlink(missing_ok=True)
 
 
-def atomic_json(path: Path, value: Any, *, overwrite: bool = False) -> None:
-    atomic_write(path, canonical_bytes(value) + b"\n", overwrite=overwrite)
+def atomic_json(path: Path, value: Any, *, overwrite: bool = False, mode: int = 0o600) -> None:
+    atomic_write(path, canonical_bytes(value) + b"\n", overwrite=overwrite, mode=mode)
 
 
 def require_safe_component(value: str, label: str = "identifier") -> str:

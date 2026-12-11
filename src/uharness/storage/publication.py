@@ -42,7 +42,7 @@ class BlobStore:
         digest = sha256_bytes(data)
         path = self.path_for(digest)
         if not path.exists():
-            atomic_write(path, data)
+            atomic_write(path, data, mode=0o640)
         return {"sha256": digest, "bytes": len(data)}
 
     def add_file(self, source: Path) -> dict[str, Any]:
@@ -67,7 +67,7 @@ class BlobStore:
                     raise RuntimeError(f"existing blob is corrupt: {hexadecimal}")
                 temporary.unlink()
             else:
-                os.chmod(temporary, 0o600)
+                os.chmod(temporary, 0o640)
                 os.link(temporary, destination)
                 temporary.unlink()
             return {"sha256": hexadecimal, "bytes": size}
@@ -204,10 +204,10 @@ class Publisher:
                 "missing_session_manifests": missing_session_manifests,
             }
             # The manifest is published last; latest.json changes only after verification.
-            atomic_json(staging / "manifest.json", manifest)
+            atomic_json(staging / "manifest.json", manifest, mode=0o640)
             destination = self.exports_dir / export_id
             os.rename(staging, destination)
-            atomic_json(self.latest_path, manifest, overwrite=True)
+            atomic_json(self.latest_path, manifest, overwrite=True, mode=0o640)
             return PublishResult(manifest, True)
         finally:
             if staging.exists():

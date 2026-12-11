@@ -176,6 +176,13 @@ sessions. The publication manifest lists missing session manifests explicitly;
 it does not reconstruct missing artifacts. Other artifact integrity errors
 still stop publication.
 
+New publication manifests and blobs are group-readable by the trusted service
+group. Existing exports and reused blobs retain their prior permissions; review
+and repair their group ownership, directory traversal, and file read permissions
+before serving them. Re-running publish alone may reuse an unchanged export or
+existing blobs and will not repair their permissions. Do not change secret
+permissions.
+
 The export API uses a dedicated non-internal bridge network to support its
 published port. The host port remains bound to `127.0.0.1`; containers on that
 bridge may reach the service. Recreate the service after changing Compose.

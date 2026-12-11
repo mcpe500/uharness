@@ -88,6 +88,19 @@ but the CLI does not. Use only a trusted `.env`, since sourcing it executes shel
 code. Verify that `HOST_DATA_DIR` is the same host directory mounted by the
 running gateway; setting the variable alone does not verify the mount.
 
+The runner and gateway share sensitive artifacts through service group GID
+`10001` in the default Compose configuration. Restrict membership in this group
+to trusted operators: members can read benchmark artifacts and may modify
+shared state. Ensure the runner user belongs to that group and start a new login
+session after changing membership. The CLI and gateway set umask `0007` for
+new shared files. Secret files remain owner-only.
+
+Bootstrap sets group ownership and setgid permissions on the top-level data
+directories. It does not recursively alter existing files or session directories.
+Existing deployments must review and repair permissions on their existing data
+separately before reuse. Do not change permissions on secret files. Rebuild and
+recreate the gateway after updating its code.
+
 ```bash
 set -a
 . ./.env

@@ -445,6 +445,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    os.umask(0o007)
     try:
         return _cli(argv)
     except KeyboardInterrupt:

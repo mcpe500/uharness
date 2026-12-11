@@ -13,6 +13,7 @@ from .app import create_app
 
 
 def main() -> None:
+    os.umask(0o007)
     settings = Settings.from_env()
     key_path = os.environ.get("ZAI_API_KEY_FILE")
     if not key_path:

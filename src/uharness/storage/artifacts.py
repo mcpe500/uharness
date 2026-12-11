@@ -53,7 +53,7 @@ class SessionArtifacts:
         if self._finalized:
             raise RuntimeError("session revision is finalized")
         path = self.path(relative)
-        atomic_write(path, data)
+        atomic_write(path, data, mode=0o640)
         return self.reference(relative, media_type)
 
     def write_json(self, relative: str, value: Any) -> dict[str, Any]:

@@ -24,12 +24,14 @@ EXPORT_DIR="${HOST_EXPORT_DIR:-/srv/u-harness/export}"
 SERVICE_UID="${SERVICE_UID:-10001}"
 SERVICE_GID="${SERVICE_GID:-10001}"
 
-${SUDO} install -d -m 0700 "${DATA_DIR}"
-${SUDO} install -d -m 0700 "${DATA_DIR}/artifacts"
-${SUDO} install -d -m 0700 "${DATA_DIR}/runtime"
-${SUDO} install -d -m 0700 "${DATA_DIR}/trusted"
+${SUDO} install -d -m 2770 "${DATA_DIR}"
+${SUDO} install -d -m 2770 "${DATA_DIR}/artifacts"
+${SUDO} install -d -m 2770 "${DATA_DIR}/runtime"
+${SUDO} install -d -m 2770 "${DATA_DIR}/trusted"
 ${SUDO} install -d -m 0700 "${EXPORT_DIR}"
-${SUDO} chown -R "${SERVICE_UID}:${SERVICE_GID}" "${DATA_DIR}" "${EXPORT_DIR}"
+${SUDO} chown "${SERVICE_UID}:${SERVICE_GID}" "${DATA_DIR}" "${DATA_DIR}/artifacts" "${DATA_DIR}/runtime" "${DATA_DIR}/trusted" "${EXPORT_DIR}"
+${SUDO} chmod 2770 "${DATA_DIR}" "${DATA_DIR}/artifacts" "${DATA_DIR}/runtime" "${DATA_DIR}/trusted"
+echo "The runner user must be a member of group ${SERVICE_GID}; existing nested files are not modified." >&2
 
 if ! command -v docker >/dev/null 2>&1; then
   if [[ ! -f /etc/os-release ]] || ! grep -q '^VERSION_ID="24.04"' /etc/os-release; then

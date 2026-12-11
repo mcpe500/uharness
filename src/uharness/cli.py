@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -24,10 +25,13 @@ from .util import new_id, utc_now
 
 def _settings(args: argparse.Namespace) -> Settings:
     settings = Settings.from_env()
+    updates: dict[str, Path] = {}
     if args.data_dir:
-        settings.data_dir = args.data_dir
+        updates["data_dir"] = args.data_dir
     if args.export_dir:
-        settings.export_dir = args.export_dir
+        updates["export_dir"] = args.export_dir
+    if updates:
+        settings = replace(settings, **updates)
     settings.validate_official_provider()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.export_dir.mkdir(parents=True, exist_ok=True)
@@ -198,15 +202,15 @@ def _validate_run_authorization(args: argparse.Namespace, row_count: int) -> Non
         raise RuntimeError("non-Hard pilot requires --limit")
 
 
-def _doctor(args: argparse.Namespace) -> int:
+def _doctor(args: argparse.Namespace, settings: Settings) -> int:
     _print({
         "status": "ok",
         "version": __version__,
-        "source_id": args.source_id if hasattr(args, "source_id") else Settings.from_env().source_id,
+        "source_id": settings.source_id,
         "provider": {"provider": "zai", "model": "glm-5.3-flash", "base_url": "https://api.z.ai/api/v1"},
         "development_pc": {"benchmark_execution": "prohibited", "provider_calls": "prohibited", "docker_builds": "prohibited"},
         "next_steps": [
-            "Install Docker Engine and Compose v2 on the target Ubuntu 24.04 VPS.",
+            "Install Docker Engine and Compose v2 on the target Ubuntu 24.04 host.",
             "Copy .env.example to a local secret-guarded .env.",
             "Set ZAI_API_KEY_FILE and EXPORT_TOKEN_FILE.",
             "Run uharness prepare --subset hard and a non-Hard pilot.",
@@ -272,7 +276,7 @@ def _verify(args: argparse.Namespace, settings: Settings) -> int:
         _print({"status": "no_export", "export_dir": str(export_root)})
         return 1
     import sqlite3
-    from ..util import sha256_file
+    from .util import sha256_file
     with latest_path.open("r", encoding="utf-8") as handle:
         manifest = json.load(handle)
     checked = 0
@@ -397,9 +401,9 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
-def _cli() -> int:
+def _cli(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     settings = _settings(args)
     if args.command == "doctor":
         return _doctor(args, settings)
@@ -424,7 +428,7 @@ def _cli() -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
-        return _cli()
+        return _cli(argv)
     except KeyboardInterrupt:
         print("uharness: stopped", file=sys.stderr)
         return 130

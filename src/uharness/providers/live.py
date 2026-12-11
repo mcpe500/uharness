@@ -8,10 +8,10 @@ from typing import Any
 
 import httpx
 
-from ...config import BASELINE_MODEL, OFFICIAL_ZAI_RESPONSES_BASE_URL
-from ...telemetry.streaming import EventDeduplicator, SSEDecoder
-from ...telemetry.usage import normalize_usage
-from ...util import atomic_json, new_id, utc_now
+from ..config import BASELINE_MODEL, OFFICIAL_ZAI_RESPONSES_BASE_URL
+from ..telemetry.streaming import EventDeduplicator, SSEDecoder
+from ..telemetry.usage import normalize_usage
+from ..util import atomic_json, new_id, utc_now
 
 
 @dataclass(frozen=True)

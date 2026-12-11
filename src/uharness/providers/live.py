@@ -72,7 +72,7 @@ def validate_live(base_url: str, api_key: str, record_path: Path) -> dict[str, A
         stream_usage_verified = False
         try:
             with client.stream(
-                "POST", f"{endpoint}", json={**payload, "stream": True}, headers={headers_accept_event_stream(api_key)}
+                "POST", f"{endpoint}", json={**payload, "stream": True}, headers=headers_accept_event_stream(api_key)
             ) as stream:
                 if stream.status_code != 200:
                     stream_error = f"HTTP {stream.status_code}"

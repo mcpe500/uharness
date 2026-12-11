@@ -61,6 +61,7 @@ class SessionRunner:
     ) -> list[str]:
         return [
             "docker", "run", "-i", "--rm", "--init", "--name", job_name,
+            "--user", f"{os.getuid()}:{os.getgid()}",
             "--network", environment.docker_network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "512", "--memory", "3g", "--cpus", "1.5",
@@ -84,6 +85,8 @@ class SessionRunner:
         retry_of: str | None = None,
         environment: RunnerEnvironment,
     ) -> dict[str, Any]:
+        if os.getuid() == 0:
+            raise RuntimeError("run the orchestrator as a non-root user so the agent is not started as root")
         token = secrets.token_urlsafe(48)
         token_hash = sha256_bytes(token.encode("utf-8"))
         session = self.database.start_session(slot["id"], retry_of=retry_of, token_hash=token_hash)

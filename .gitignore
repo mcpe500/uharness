@@ -1,0 +1,45 @@
+.python-version
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.token
+config/local/
+
+# Research data and runtime state
+/data/
+/data
+/export/
+/export
+artifacts/
+runtime/
+trusted/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+state.json
+
+# Compressed, binary, or generated research artifacts
+*.gz
+*.zip
+*.parquet
+*.log
+
+# Python environments and build products
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+*~

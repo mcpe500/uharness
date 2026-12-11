@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format follows Keep a Changelog.
+
+## [0.1.0] — 2026-12-11
+
+### Changed
+- Documentation sanitized for publication: research, deployment, and host-agent wording generalized.
+
+## [0.1.0] — 2026-12-10
+
+### Added
+- Initial v0.1.0 baseline project structure.
+- Pinned baseline configuration for Codex CLI 0.175.0, GLM-5.3-Flash, and the official Z.ai Responses endpoint.
+- Baseline measurement primitives for provider token accounting, ordered SSE capture, duplicate detection, exact repair rounds, recursive redaction, and disk-space gates.
+- SQLite schema, single-writer persistence, durable retry lineage, committed watermarks, telemetry gaps, and resource recording.
+- Immutable session artifact storage, deterministic compression, manifests, consistent SQLite backup publication, content-addressed blobs, atomic export manifests, and an authenticated read-only export API.
+- Transparent Responses gateway implementation with fail-closed telemetry, ordered raw and parsed SSE capture, request-action linkage, and provider usage normalization.
+- BigCodeBench Hard preparation and official-offline evaluator command construction using the supported `BIGCODEBENCH_OVERRIDE_PATH`.
+- Trusted Docker session runner with isolated workspaces, per-session Codex homes, no provider key inside the agent, resource sampling, and durable capture design.
+- Explicit live provider validation command design and paid-campaign gating placeholders.
+- Initial CLI source for prepare, status, stop, run, resume, publish, verify, provider validation, and service entry points.
+
+### Security
+- No credentials or research data are tracked.
+- `.env.example` contains paths and non-secret defaults only.
+- `.gitignore` excludes secrets, local data, databases, exports, runtime state, benchmark parquet files, compressed research artifacts, and virtual environments.
+
+### Test status
+- No automated tests were run on this development PC.
+- Runtime integration and benchmark execution remain blocked for the designated testing environment.
+
+### Known gaps
+- Docker Compose, gateway and export service orchestration, full CLI bootstrap workflow, automated tests, live provider validation, official evaluator validation, and the pull-client integration remain pending.

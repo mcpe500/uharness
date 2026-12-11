@@ -1,0 +1,437 @@
+"""U-Harness command-line interface for the trusted orchestrator."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+import yaml
+
+from . import __version__
+from .config import Settings, read_secret_file
+from .dataset import agent_prompt, prepare_dataset
+from .evaluation import evaluate_solution
+from .providers import live as live_provider
+from .runner import RunnerEnvironment, SessionRunner
+from .storage.database import Database
+from .storage.publication import Publisher
+from .util import new_id, utc_now
+
+
+def _settings(args: argparse.Namespace) -> Settings:
+    settings = Settings.from_env()
+    if args.data_dir:
+        settings.data_dir = args.data_dir
+    if args.export_dir:
+        settings.export_dir = args.export_dir
+    settings.validate_official_provider()
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.export_dir.mkdir(parents=True, exist_ok=True)
+    return settings
+
+
+def _print(value: Any) -> None:
+    print(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False))
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="uharness", description="Trusted baseline U-Harness CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--export-dir", type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser("doctor", help="Check local configuration and paths")
+
+    prepare = commands.add_parser("prepare", help="Prepare and validate a pinned benchmark dataset")
+    prepare.add_argument("--benchmark", default="bigcodebench")
+    prepare.add_argument("--subset", choices=["hard", "full"], required=True)
+    prepare.add_argument("--split", default="instruct")
+    prepare.add_argument("--dataset-repository")
+    prepare.add_argument("--dataset-revision")
+    prepare.add_argument("--dataset-split")
+    prepare.add_argument("--exclude-hard-task-ids", action="store_true")
+    prepare.add_argument("--expected-sha256")
+
+    status = commands.add_parser("status", help="Show durable experiment status")
+    status.add_argument("--experiment", required=True)
+
+    stop = commands.add_parser("stop", help="Request a safe cooperative stop for an experiment")
+    stop.add_argument("--experiment", required=True)
+
+    run = commands.add_parser("run", help="Start or continue an explicitly authorized campaign")
+    run.add_argument("--experiment", required=True)
+    run.add_argument("--phase", required=True,
+                     choices=["development", "smoke", "pilot", "exploratory", "main"])
+    run.add_argument("--config", type=Path, required=True)
+    run.add_argument("--subset", choices=["hard", "full"], default="hard")
+    run.add_argument("--replications", type=int)
+    run.add_argument("--limit", type=int)
+    run.add_argument("--dataset-repository")
+    run.add_argument("--dataset-revision")
+    run.add_argument("--dataset-split")
+    run.add_argument("--exclude-hard-task-ids", action="store_true")
+    run.add_argument("--expected-sha256")
+    run.add_argument("--provider-key-file", required=True)
+    run.add_argument("--model-catalog", type=Path, required=True)
+    run.add_argument("--agent-image", default="uharness-agent:0.1.0")
+    run.add_argument("--evaluator-image")
+    run.add_argument("--calibrated", action="store_true", default=True)
+    run.add_argument("--parallel", type=int, default=1)
+    run.add_argument("--yes-i-approve-provider-usage", action="store_true")
+    run.add_argument("--authorized-full-hard-task-set", action="store_true")
+
+    commands.add_parser("resume", help="Resume pending durable slots after review or interruption")
+
+    publish = commands.add_parser("publish", help="Publish a consistent read-only research snapshot")
+    publish.add_argument("--include-active", action="store_true")
+    commands.add_parser("verify", help="Verify published export manifests and blobs")
+
+    provider = commands.add_parser("validate-provider", help="Run an explicitly approved live provider gate")
+    provider.add_argument("--provider-key-file", required=True)
+    provider.add_argument("--yes-i-approve-provider-usage", action="store_true")
+
+    commands.add_parser("serve-gateway", help="Serve the baseline gateway service")
+    commands.add_parser("serve-export", help="Serve the authenticated export API service")
+    return parser
+
+
+def _experiment_config(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        value = yaml.safe_load(handle)
+    if not isinstance(value, dict) or not value.get("experiment_id"):
+        raise RuntimeError("experiment configuration requires experiment_id")
+    return value
+
+
+def _experiment_rows(settings: Settings, args: argparse.Namespace) -> tuple[list[dict[str, Any]], dict[str, Path], dict[str, Any]]:
+    default_revision = settings.dataset_revision if args.subset == "hard" else "b74c0d0bf70d2c0bc459be537895cca163007f1a"
+    repository = args.dataset_repository or ("bigcode/bigcodebench-hard" if args.subset == "hard" else "bigcode/bigcodebench")
+    revision = args.dataset_revision or default_revision
+    split = args.dataset_split or settings.dataset_split
+    manifest = prepare_dataset(
+        settings.data_dir / "trusted",
+        repository=repository,
+        revision=revision,
+        split=split,
+        subset=args.subset,
+        expected_sha256=args.expected_sha256,
+    )
+    hard_ids: set[str] = set()
+    if args.subset == "full" and args.exclude_hard_task_ids:
+        hard_manifest = prepare_dataset(
+            settings.data_dir / "trusted",
+            repository="bigcode/bigcodebench-hard",
+            revision=settings.dataset_revision,
+            split=settings.dataset_split,
+            subset="hard",
+        )
+        hard_root = (
+            settings.data_dir / "trusted" / "datasets"
+            / hard_manifest["repository"].replace("/", "__")
+            / hard_manifest["revision"] / hard_manifest["split"]
+        )
+        hard_manifest_path = next(hard_root.glob("manifest.json"), None)
+        if hard_manifest_path is None:
+            raise RuntimeError("prepared Hard manifest not found")
+        with hard_manifest_path.open("r", encoding="utf-8") as handle:
+            hard_record = json.load(handle)
+        hard_private = hard_manifest_path.parent / hard_record["private_records"]["path"]
+        for line in hard_private.read_text(encoding="utf-8").splitlines():
+            if line:
+                task = json.loads(line)
+                hard_ids.add(task["task_id"])
+    trusted_root = settings.data_dir / "trusted" / "datasets" / repository.replace("/", "__") / revision / split
+    manifest_path = next(trusted_root.glob("manifest.json"), None)
+    if manifest_path is None:
+        raise RuntimeError("prepared manifest not found")
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        record = json.load(handle)
+    if record["task_count"] != manifest["task_count"]:
+        raise RuntimeError("prepared manifest disagrees with its records")
+    private_path = manifest_path.parent / record["private_records"]["path"]
+    rows: list[dict[str, Any]] = []
+    paths: dict[str, Path] = {}
+    for line in private_path.read_text(encoding="utf-8").splitlines():
+        if not line:
+            continue
+        task = json.loads(line)
+        if task["task_id"] in hard_ids:
+            continue
+        paths[task["task_id"]] = private_path
+        rows.append({
+            "id": task["task_id"],
+            "benchmark": "bigcodebench",
+            "subset": args.subset,
+            "split": "instruct",
+            "prompt_sha256": None,
+            "metadata": {"entry_point": task["entry_point"], "libs": task.get("libs")},
+            "prompt": agent_prompt(task),
+        })
+    if not rows:
+        raise RuntimeError("selected dataset task set is empty")
+    return rows, paths, manifest
+
+
+def _stop_path(settings: Settings, experiment_id: str) -> Path:
+    return settings.data_dir / "stop" / f"{experiment_id}.json"
+
+
+def _stop_requested(settings: Settings, experiment_id: str) -> bool:
+    return _stop_path(settings, experiment_id).exists()
+
+
+def _validate_run_authorization(args: argparse.Namespace, row_count: int) -> None:
+    if not args.yes_i_approve_provider_usage:
+        raise RuntimeError("explicit owner approval required: --yes-i-approve-provider-usage")
+    if args.subset == "hard" and row_count != 148:
+        raise RuntimeError("Hard task set must contain 148 BigCodeBench tasks")
+    if args.parallel != 1:
+        raise RuntimeError("v0.1.0 orchestrator currently enforces concurrency one")
+    if args.subset == "hard" and args.limit is None and not args.authorized_full_hard_task_set:
+        raise RuntimeError("full 148-task Hard campaign requires --authorized-full-hard-task-set")
+    if args.subset == "full" and args.limit is None:
+        raise RuntimeError("non-Hard pilot requires --limit")
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    _print({
+        "status": "ok",
+        "version": __version__,
+        "source_id": args.source_id if hasattr(args, "source_id") else Settings.from_env().source_id,
+        "provider": {"provider": "zai", "model": "glm-5.3-flash", "base_url": "https://api.z.ai/api/v1"},
+        "development_pc": {"benchmark_execution": "prohibited", "provider_calls": "prohibited", "docker_builds": "prohibited"},
+        "next_steps": [
+            "Install Docker Engine and Compose v2 on the target Ubuntu 24.04 VPS.",
+            "Copy .env.example to a local secret-guarded .env.",
+            "Set ZAI_API_KEY_FILE and EXPORT_TOKEN_FILE.",
+            "Run uharness prepare --subset hard and a non-Hard pilot.",
+            "Run uharness validate-provider only with explicit approval.",
+        ],
+    })
+    return 0
+
+
+def _prepare(args: argparse.Namespace, settings: Settings) -> int:
+    rows, _, manifest = _experiment_rows(settings, args)
+    _print({"status": "prepared", "tasks": len(rows), **manifest})
+    return 0
+
+
+def _status(args: argparse.Namespace, settings: Settings) -> int:
+    database = _database(settings)
+    experiment = database.experiment(args.experiment)
+    if experiment is None:
+        _print({"status": "not_found", "experiment_id": args.experiment})
+        return 1
+    _print({
+        "experiment": experiment,
+        "coverage": database.coverage(),
+        "stop_requested": _stop_requested(settings, args.experiment),
+    })
+    return 0
+
+
+def _stop(args: argparse.Namespace, settings: Settings) -> int:
+    path = _stop_path(settings, args.experiment)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema_version": "uharness.stop.v1", "experiment_id": args.experiment,
+               "requested_at": utc_now(), "stop_id": new_id("stop")}
+    path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    _print({"status": "stop_requested", "experiment_id": args.experiment, "path": str(path)})
+    return 0
+
+
+def _validate_provider(args: argparse.Namespace, settings: Settings) -> int:
+    if not args.yes_i_approve_provider_usage:
+        raise RuntimeError("explicit owner approval required: --yes-i-approve-provider-usage")
+    api_key = read_secret_file(args.provider_key_file)
+    result = live_provider.validate_live(settings.provider_base_url, api_key, settings.data_dir / "trusted" / "provider-gates")
+    _print(result)
+    return 0 if "blocker" not in result else 1
+
+
+def _publish(args: argparse.Namespace, settings: Settings) -> int:
+    database = _database(settings)
+    publisher = Publisher(database, settings.data_dir / "artifacts", settings.export_dir, settings.min_free_disk_gib)
+    result = publisher.publish(include_active=args.include_active)
+    _print({"export_id": result.manifest["export_id"], "created": result.created,
+            "content_fingerprint": result.manifest["content_fingerprint"],
+            "coverage": result.manifest["coverage"]})
+    return 0
+
+
+def _verify(args: argparse.Namespace, settings: Settings) -> int:
+    export_root = settings.export_dir
+    latest_path = export_root / "latest.json"
+    if not latest_path.is_file():
+        _print({"status": "no_export", "export_dir": str(export_root)})
+        return 1
+    import sqlite3
+    from ..util import sha256_file
+    with latest_path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    checked = 0
+    for entry in manifest["files"]:
+        blob = export_root / "blobs" / "sha256" / entry["sha256"][:2] / entry["sha256"]
+        if not blob.is_file() or blob.stat().st_size != entry["bytes"] or sha256_file(blob) != entry["sha256"]:
+            _print({"status": "failed", "path": entry["path"], "sha256": entry["sha256"]})
+            return 1
+        checked += 1
+    database_blob = export_root / "blobs" / "sha256" / manifest["database"]["sha256"][:2] / manifest["database"]["sha256"]
+    connection = sqlite3.connect(f"file:{database_blob}?mode=ro", uri=True)
+    try:
+        quick_check = connection.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        connection.close()
+    if quick_check != "ok":
+        _print({"status": "failed", "reason": "SQLite quick_check", "result": quick_check})
+        return 1
+    _print({"status": "ok", "export_id": manifest["export_id"], "files": checked,
+            "database": {"sha256": manifest["database"]["sha256"], "quick_check": quick_check},
+            "coverage": manifest["coverage"]})
+    return 0
+
+
+def _database(settings: Settings) -> Database:
+    return Database(settings.data_dir / "uharness.sqlite", settings.source_id)
+
+
+def _serve(args: argparse.Namespace) -> int:
+    if args.command == "serve-gateway":
+        from .gateway.server import main
+    else:
+        from .export_api.server import main
+    main()
+    return 0
+
+
+def _run_like(args: argparse.Namespace, settings: Settings) -> int:
+    config = _experiment_config(args.config)
+    rows, private_paths, dataset_manifest = _experiment_rows(settings, args)
+    _validate_run_authorization(args, len(rows))
+    replications = args.replications or int(config.get("replications", 1))
+    database = _database(settings)
+    if database.experiment(args.experiment) is None:
+        configuration = {
+            "experiment_id": args.experiment,
+            "phase": args.phase,
+            "mode": settings.mode,
+            "provider": settings.provider,
+            "provider_base_url": settings.provider_base_url,
+            "model": settings.model,
+            "codex_version": settings.codex_version,
+            "codex_npm_integrity": settings.codex_npm_integrity,
+            "reasoning_effort": "max",
+            "reasoning_summary": "none",
+            "provider_request_retries": 0,
+            "provider_stream_retries": 0,
+            "additional_compression": False,
+            "local_slm": False,
+            "intelligent_routing": False,
+            "dataset_revision": dataset_manifest["revision"],
+            "dataset_repository": dataset_manifest["repository"],
+            "dataset_split": dataset_manifest["split"],
+            "dataset_checksum": dataset_manifest["source_parquet"]["sha256"],
+        }
+        tasks = [dict(row) for row in rows]
+        if args.limit is not None:
+            tasks = tasks[: args.limit]
+        database.create_experiment(
+            args.experiment, args.phase, configuration, tasks, replications,
+            settings.dataset_revision, dataset_manifest["source_parquet"]["sha256"], int(os.environ.get("UHARNESS_RANDOM_SEED", "0")),
+            settings.protocol_version,
+        )
+    elif args.phase != database.experiment(args.experiment)["phase"]:
+        raise RuntimeError("phase differs from the recorded experiment configuration")
+
+    environment = RunnerEnvironment(
+        provider_key=read_secret_file(args.provider_key_file),
+        validated_model_catalog=args.model_catalog,
+        docker_network=config.get("docker_network", "uharness-agent-internal"),
+        agent_image=args.agent_image,
+    )
+    runner = SessionRunner(settings, database, Path(__file__).resolve().parents[2])
+    task_map = {row["id"]: row for row in rows}
+    private_path_for = {row["id"]: private_paths[row["id"]] for row in rows if row["id"] in private_paths}
+    results = []
+    while True:
+        if _stop_requested(settings, args.experiment):
+            _print({"status": "stopped", "experiment_id": args.experiment, "completed_sessions": len(results)})
+            return 0
+        slot = database.next_slot(args.experiment)
+        if slot is None:
+            break
+        task = task_map.get(slot["task_id"])
+        if task is None:
+            raise RuntimeError(f"durable slot references unknown task {slot['task_id']}")
+        result = runner.run_session(args.experiment, slot, task, environment=environment)
+        evaluation_result = None
+        solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
+        if args.evaluator_image and solution_path.is_file() and result.get("solution_sha256"):
+            evaluation_result = evaluate_solution(
+                database,
+                settings.data_dir / "artifacts",
+                settings.data_dir / "runtime",
+                args.experiment,
+                result["session_id"],
+                task["id"],
+                args.subset,
+                private_path_for[task["id"]],
+                solution_path.read_bytes(),
+                args.evaluator_image,
+                calibrated=args.calibrated,
+                parallel=1,
+            )
+        attempts = database.slot_attempts(slot["id"])
+        infrastructure = result.get("termination") in {"process_restart", "telemetry_persistence_failure"}
+        if infrastructure and len(attempts) <= 1 and args.phase in {"main", "exploratory", "pilot"}:
+            database.mark_slot_retry_pending(slot["id"])
+        results.append({"slot_id": slot["id"], **result, "evaluation": evaluation_result})
+    _print({"status": "finished", "experiment_id": args.experiment, "sessions": len(results),
+            "coverage": database.coverage(), "results": results})
+    return 0
+
+
+def _cli() -> int:
+    parser = _parser()
+    args = parser.parse_args()
+    settings = _settings(args)
+    if args.command == "doctor":
+        return _doctor(args, settings)
+    if args.command == "prepare":
+        return _prepare(args, settings)
+    if args.command == "status":
+        return _status(args, settings)
+    if args.command == "stop":
+        return _stop(args, settings)
+    if args.command in {"run", "resume"}:
+        return _run_like(args, settings)
+    if args.command == "publish":
+        return _publish(args, settings)
+    if args.command == "verify":
+        return _verify(args, settings)
+    if args.command == "validate-provider":
+        return _validate_provider(args, settings)
+    if args.command in {"serve-gateway", "serve-export"}:
+        return _serve(args)
+    raise RuntimeError(f"unhandled command {args.command}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _cli()
+    except KeyboardInterrupt:
+        print("uharness: stopped", file=sys.stderr)
+        return 130
+    except Exception as error:
+        print(f"uharness: error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

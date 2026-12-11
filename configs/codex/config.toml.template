@@ -1,0 +1,29 @@
+# Trusted runner copies this file into each per-session CODEX_HOME.
+# No Z.ai credential is present in the agent container.
+model = "glm-5.3-flash"
+model_provider = "uharness"
+model_catalog_json = "/home/codex/models.json"
+model_reasoning_effort = "max"
+model_reasoning_summary = "none"
+approval_policy = "never"
+sandbox_mode = "workspace-write"
+check_for_update_on_startup = false
+cli_auth_credentials_store = "ephemeral"
+history.persistence = "save-all"
+analytics.enabled = false
+feedback.enabled = false
+agents.enabled = false
+features.multi_agent = false
+features.memories = false
+# Preserve native Codex context management. U-Harness adds no compressor,
+# decompressor, prompt rewrite, cache, routing, fallback, or extra inference.
+
+[model_providers.uharness]
+name = "U-Harness baseline gateway"
+base_url = "http://gateway:8080/v1"
+env_key = "UHARNESS_INTERNAL_TOKEN"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+stream_idle_timeout_ms = 300000
+requires_openai_auth = false

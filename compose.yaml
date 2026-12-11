@@ -1,0 +1,94 @@
+name: uharness
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    image: uharness-gateway:0.1.0
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    environment:
+      NODE_ID: ${NODE_ID}
+      HARNESS_MODE: ${HARNESS_MODE}
+      CLOUD_PROVIDER: ${CLOUD_PROVIDER}
+      CLOUD_MODEL: ${CLOUD_MODEL}
+      CLOUD_BASE_URL: ${CLOUD_BASE_URL}
+      HOST_DATA_DIR: /srv/data
+      HOST_EXPORT_DIR: /srv/export
+      TELEMETRY_LEVEL: ${TELEMETRY_LEVEL}
+      TELEMETRY_FAILURE_POLICY: ${TELEMETRY_FAILURE_POLICY}
+      MIN_FREE_DISK_GIB: ${MIN_FREE_DISK_GIB}
+      EXPORT_INCLUDE_ACTIVE: ${EXPORT_INCLUDE_ACTIVE}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES}
+      GATEWAY_BIND: 0.0.0.0
+      GATEWAY_PORT: 8080
+      ZAI_API_KEY_FILE: /run/secrets/zai_api_key
+    secrets:
+      - source: zai_api_key
+        target: zai_api_key
+    volumes:
+      - ${HOST_DATA_DIR}:/srv/data
+    networks:
+      agent-internal:
+        aliases:
+          - gateway
+      provider-egress: {}
+
+  export-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.export-api
+    image: uharness-export-api:0.1.0
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    environment:
+      NODE_ID: ${NODE_ID}
+      HOST_DATA_DIR: /srv/data
+      HOST_EXPORT_DIR: /srv/export
+      EXPORT_INCLUDE_ACTIVE: ${EXPORT_INCLUDE_ACTIVE}
+      EXPORT_BIND: 0.0.0.0
+      EXPORT_PORT: 8081
+      EXPORT_TOKEN_FILE: /run/secrets/export_token
+    secrets:
+      - source: export_token
+        target: export_token
+    volumes:
+      - ${HOST_EXPORT_DIR}:/srv/export:ro
+    ports:
+      - 127.0.0.1:${EXPORT_PORT:-8081}:8081
+    networks:
+      export-internal: {}
+
+networks:
+  agent-internal:
+    name: uharness-agent-internal
+    internal: true
+  provider-egress:
+    name: uharness-provider-egress
+  export-internal:
+    name: uharness-export-internal
+    internal: true
+
+secrets:
+  zai_api_key:
+    file: ${ZAI_API_KEY_FILE}
+  export_token:
+    file: ${EXPORT_TOKEN_FILE}

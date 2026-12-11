@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+  PYTHON="${VIRTUAL_ENV}/bin/python"
+elif [[ -x "${ROOT}/.venv/bin/python" ]]; then
+  PYTHON="${ROOT}/.venv/bin/python"
+else
+  echo "No virtual environment found. Run: python3 -m venv .venv && .venv/bin/pip install -e '.[benchmark]'" >&2
+  exit 2
+fi
+
+PYTHONPATH="${ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}" exec "${PYTHON}" -m uharness "$@"

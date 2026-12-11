@@ -1,0 +1,41 @@
+schema_version: uharness.experiment.v1
+experiment_id: bcb-nonhard-pilot-v001
+phase: pilot
+benchmark: bigcodebench
+subset: full
+split: instruct
+dataset_repository: bigcode/bigcodebench
+dataset_revision: b74c0d0bf70d2c0bc459be537895cca163007f1a
+dataset_split: v0.1.4
+exclude_hard_task_ids: true
+task_limit: 2
+replications: 1
+concurrency: 1
+mode: baseline
+provider: zai
+model: glm-5.3-flash
+provider_base_url: https://api.z.ai/api/v1
+codex_version: 0.175.0
+reasoning_effort: max
+reasoning_summary: none
+provider_request_retries: 0
+provider_stream_retries: 0
+additional_compression: false
+local_slm: false
+intelligent_routing: false
+evaluator:
+  package_version: 0.2.5
+  source_revision: 09dd993f46c3fbf3a799465bb96d524edcb0b199
+  execution: local
+  calibrated: true
+  pass_k: "1"
+  parallel: 1
+  min_time_limit: 1
+  max_as_limit_mb: 2048
+  max_data_limit_mb: 2048
+  max_stack_limit_mb: 10
+launch_requires:
+  provider_policy_approval: true
+  live_provider_gate: true
+  reference_solution_gate: true
+  explicit_campaign_flag: true

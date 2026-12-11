@@ -83,6 +83,17 @@ The agent image installs Codex CLI `0.175.0`, Node.js 22, Python 3.12, and git. 
 
 ## 5. Prepare pinned benchmark datasets
 
+Export the configuration before running the CLI. Compose reads `.env` itself,
+but the CLI does not. Use only a trusted `.env`, since sourcing it executes shell
+code. Verify that `HOST_DATA_DIR` is the same host directory mounted by the
+running gateway; setting the variable alone does not verify the mount.
+
+```bash
+set -a
+. ./.env
+set +a
+```
+
 ```bash
 ./scripts/uharness prepare --subset hard
 ./scripts/uharness prepare --subset full --exclude-hard-task-ids

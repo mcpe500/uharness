@@ -70,6 +70,7 @@ class SessionRunner:
             "--volume", f"{codex_home.resolve()}:/home/codex:rw",
             "--env", "CODEX_HOME=/home/codex",
             "--env", "UHARNESS_INTERNAL_TOKEN",
+            "--env", "UHARNESS_SESSION_ID",
             "--workdir", "/workspace",
             environment.agent_image,
             "codex", "exec", "--json", "--skip-git-repo-check",
@@ -132,6 +133,7 @@ class SessionRunner:
             "TERM": "dumb",
             "CODEX_HOME": "/home/codex",
             "UHARNESS_INTERNAL_TOKEN": token,
+            "UHARNESS_SESSION_ID": session_id,
         }
         process = subprocess.Popen(
             command,

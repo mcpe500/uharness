@@ -22,6 +22,7 @@ features.memories = false
 name = "U-Harness baseline gateway"
 base_url = "http://gateway:8080/v1"
 env_key = "UHARNESS_INTERNAL_TOKEN"
+env_http_headers = { "X-UHarness-Session-Id" = "UHARNESS_SESSION_ID" }
 wire_api = "responses"
 request_max_retries = 0
 stream_max_retries = 0

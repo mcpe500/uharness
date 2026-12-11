@@ -417,6 +417,11 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
 def _cli(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command in {"run", "resume"} and not args.data_dir and not os.environ.get("HOST_DATA_DIR"):
+        raise RuntimeError(
+            "run and resume require HOST_DATA_DIR or --data-dir; use the same host directory "
+            "mounted by the gateway, and export .env variables before starting the CLI"
+        )
     settings = _settings(args)
     if args.command == "doctor":
         return _doctor(args, settings)

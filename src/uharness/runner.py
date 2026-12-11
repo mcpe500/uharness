@@ -60,7 +60,7 @@ class SessionRunner:
         self, workspace: Path, codex_home: Path, environment: RunnerEnvironment, job_name: str
     ) -> list[str]:
         return [
-            "docker", "run", "--rm", "--init", "--name", job_name,
+            "docker", "run", "-i", "--rm", "--init", "--name", job_name,
             "--network", environment.docker_network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "512", "--memory", "3g", "--cpus", "1.5",

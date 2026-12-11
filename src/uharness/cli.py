@@ -80,7 +80,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--dataset-split")
     run.add_argument("--exclude-hard-task-ids", action="store_true")
     run.add_argument("--expected-sha256")
-    run.add_argument("--provider-key-file", required=True)
+    run.add_argument("--provider-key-file", required=True, type=Path)
     run.add_argument("--model-catalog", type=Path, required=True)
     run.add_argument("--agent-image", default="uharness-agent:0.1.0")
     run.add_argument("--evaluator-image")
@@ -96,7 +96,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("verify", help="Verify published export manifests and blobs")
 
     provider = commands.add_parser("validate-provider", help="Run an explicitly approved live provider gate")
-    provider.add_argument("--provider-key-file", required=True)
+    provider.add_argument("--provider-key-file", required=True, type=Path)
     provider.add_argument("--yes-i-approve-provider-usage", action="store_true")
 
     commands.add_parser("serve-gateway", help="Serve the baseline gateway service")

@@ -7,6 +7,11 @@ All notable changes to this project are documented in this file. The format foll
 ### Changed
 - Documentation sanitized for publication: research, deployment, and host-agent wording generalized.
 
+### Fixed
+- Relative imports in `providers/live.py` and `cli.py` that pointed beyond the top-level package; both prevented CLI startup.
+- `main(argv)` now passes its argument through to the parser instead of reading `sys.argv` only.
+- Added `src/uharness/__main__.py` so `python -m uharness` and `scripts/uharness` work.
+
 ## [0.1.0] — 2026-12-10
 
 ### Added

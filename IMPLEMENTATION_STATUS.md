@@ -1,6 +1,6 @@
 # U-Harness Implementation Status
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 Repository: `u-harness`
 Milestone: `v0.1.0` — Baseline and Research Observability
 
@@ -13,7 +13,9 @@ Milestone: `v0.1.0` — Baseline and Research Observability
 ### Partial CLI
 - Initial CLI entry point exists for `doctor`, `prepare`, `status`, `stop`, `run`, `resume`, `publish`, `verify`, `validate-provider`, `serve-gateway`, and `serve-export`.
 - Explicit provider-usage approval gate and full Hard campaign authorization gate.
-- No CLI command has been executed here.
+- Static verification on this development PC: every module imports cleanly after dependencies are installed, and `uharness doctor` returns `status: ok` with scratch data/export directories.
+- Three entry-point defects were found by that check and fixed: relative imports in `src/uharness/providers/live.py` and `src/uharness/cli.py` that pointed beyond the top-level package, `main(argv)` ignoring its argument, and a missing `src/uharness/__main__.py` for `python -m uharness`.
+- No provider call, dataset preparation, evaluator run, Docker build, gateway server, campaign, or export API request has been executed here.
 
 ### Untested deployment scaffolding
 - Bootstrap script creates `.env`, host directories, secret placeholders, and installs Docker only if missing.
@@ -53,6 +55,7 @@ Milestone: `v0.1.0` — Baseline and Research Observability
 ## Pending functionality
 
 - Complete CLI commands: `doctor`, `prepare`, `smoke`, `run`, `status`, `resume`, `stop`, `interactive`, `verify`, `publish`.
+- Static smoke check of the gateway and export API applications without provider calls on the development PC; runtime routes remain unexercised.
 - Execute and validate the Docker, Compose, bootstrap, install-server, and runbook workflow on the target host.
 - Provider live-verification CLI command and recorded gate.
 - Complete authoritative-dataset preparation workflow for both the 148-task Hard campaign and a small non-Hard pilot.

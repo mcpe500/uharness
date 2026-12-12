@@ -627,7 +627,7 @@ class Database:
             )
 
     def record_event(
-        self, event_id: str, session_id: str, sequence: int, event_type: str,
+        self, event_id: str, session_id: str, event_type: str,
         payload_ref: str, duplicate_of: str | None = None,
     ) -> bool:
         with self.transaction() as connection:
@@ -636,6 +636,10 @@ class Database:
                 if existing["payload_ref"] != payload_ref:
                     raise ValueError(f"conflicting duplicate event: {event_id}")
                 return False
+            sequence = connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM events WHERE session_id=?",
+                (session_id,),
+            ).fetchone()[0]
             connection.execute(
                 "INSERT INTO events(event_id,session_id,sequence,timestamp,type,duplicate_of,payload_ref) VALUES(?,?,?,?,?,?,?)",
                 (event_id, session_id, sequence, utc_now(), event_type, duplicate_of, payload_ref),

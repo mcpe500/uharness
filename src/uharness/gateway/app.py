@@ -332,7 +332,7 @@ class Gateway:
                     "request_id": request_id,
                 }
 
-            def handle_event(event: SSEEvent, event_payload: Any, event_number: int) -> dict[str, Any] | None:
+            def handle_event(event: SSEEvent, event_payload: Any) -> dict[str, Any] | None:
                 nonlocal completed
                 identity = deduplicator.identity(event, event_payload)
                 admitted = deduplicator.admit(identity, event_payload)
@@ -352,7 +352,7 @@ class Gateway:
                     },
                 )
                 self.database.record_event(
-                    local_event_id, session["id"], event_number,
+                    local_event_id, session["id"],
                     event_type, f"events.jsonl.gz#{local_event_id}", None if admitted else identity,
                 )
                 if not admitted or not isinstance(event_payload, dict):
@@ -367,7 +367,6 @@ class Gateway:
                 return None
 
             chunk_number = 0
-            event_number = 0
             try:
                 async for chunk in upstream.aiter_raw():
                     chunk_number += 1
@@ -385,14 +384,12 @@ class Gateway:
                         },
                     )
                     for event in decoder.feed(chunk):
-                        event_number += 1
-                        candidate = handle_event(event, event.json_data(), event_number)
+                        candidate = handle_event(event, event.json_data())
                         if candidate is not None:
                             completed = candidate
                     yield chunk
                 for event in decoder.finish():
-                    event_number += 1
-                    candidate = handle_event(event, event.json_data(), event_number)
+                    candidate = handle_event(event, event.json_data())
                     if candidate is not None:
                         completed = candidate
                 response_ref = f"requests/{request_id}/upstream-response.json"

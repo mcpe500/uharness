@@ -87,7 +87,8 @@ def evaluate_solution(
         image_reference,
         "--execution", "local", "--split", "instruct", "--subset", subset,
         "--samples", "/app/work/samples.jsonl", "--selective_evaluate", task_id,
-        "--pass_k", "1", "--parallel", str(parallel),
+        # Fire parses a bare 1 as an integer, which BigCodeBench 0.2.5 cannot iterate.
+        "--pass_k", '"1"', "--parallel", str(parallel),
         "--min_time_limit", str(min_time_limit), "--max_as_limit", str(max_as_limit_mb),
         "--max_data_limit", str(max_data_limit_mb), "--max_stack_limit", str(max_stack_limit_mb),
         "--resume=false",

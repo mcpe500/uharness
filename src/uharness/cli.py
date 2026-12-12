@@ -397,6 +397,16 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             raise RuntimeError(f"durable slot references unknown task {slot['task_id']}")
         result = runner.run_session(args.experiment, slot, task, environment=environment)
         evaluation_result = None
+        if result.get("solution_sha256") is None:
+            _print({
+                "status": "blocked",
+                "reason": result.get("termination", "solution_missing"),
+                "experiment_id": args.experiment,
+                "slot_id": slot["id"],
+                "session_id": result["session_id"],
+                "message": "No usable solution.py was captured; no further tasks were started.",
+            })
+            return 1
         solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
         if args.evaluator_image and solution_path.is_file() and result.get("solution_sha256"):
             evaluation_result = evaluate_solution(

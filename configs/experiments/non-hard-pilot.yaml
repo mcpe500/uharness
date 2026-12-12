@@ -31,8 +31,8 @@ evaluator:
   pass_k: "1"
   parallel: 1
   min_time_limit: 1
-  max_as_limit_mb: 2048
-  max_data_limit_mb: 2048
+  max_as_limit_mb: 5120
+  max_data_limit_mb: 5120
   max_stack_limit_mb: 10
 launch_requires:
   provider_policy_approval: true

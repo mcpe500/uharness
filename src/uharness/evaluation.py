@@ -58,8 +58,8 @@ def evaluate_solution(
     parallel: int = 1,
     calibrated: bool = True,
     min_time_limit: int = 1,
-    max_as_limit_mb: int = 2048,
-    max_data_limit_mb: int = 2048,
+    max_as_limit_mb: int = 5120,
+    max_data_limit_mb: int = 5120,
     max_stack_limit_mb: int = 10,
 ) -> dict[str, Any]:
     """Run only after Codex exits; hidden tests never enter the agent mount namespace."""

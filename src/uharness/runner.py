@@ -236,6 +236,8 @@ class SessionRunner:
             state, termination = "telemetry_failed", "telemetry_persistence_failure"
         elif return_code != 0 and solution_bytes is None:
             state, termination = "failed", "codex_exit_nonzero"
+        elif solution_bytes is None:
+            state, termination = "failed", "solution_missing"
         else:
             state, termination = "completed", "codex_exit"
         self.database.finish_session(session_id, state, termination, "incomplete" if telemetry_failed else "complete", duration_ms=duration_ms)

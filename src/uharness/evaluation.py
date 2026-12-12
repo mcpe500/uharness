@@ -69,6 +69,10 @@ def evaluate_solution(
     revision = session["revision"] + 1
     artifacts = SessionArtifacts(artifact_root, experiment_id, session_id, revision)
     work = runtime_root / "evaluations" / session_id / str(revision)
+    if work.exists():
+        # Runtime staging is not research data; a leftover directory belongs to an
+        # interrupted earlier attempt at this same revision and is safe to replace.
+        shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=False)
     original_hash = sha256_bytes(solution)
     artifacts.write_bytes("original-solution.py", solution, "text/x-python")

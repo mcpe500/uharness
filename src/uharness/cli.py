@@ -15,7 +15,7 @@ import yaml
 from . import __version__
 from .config import Settings, read_secret_file
 from .dataset import agent_prompt, prepare_dataset
-from .evaluation import evaluate_solution
+from .evaluation import EvaluationError, evaluate_solution
 from .providers import live as live_provider
 from .runner import CODEX_SANDBOX_MODE, RunnerEnvironment, SessionRunner
 from .storage.database import Database
@@ -417,26 +417,33 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             })
             return 1
         solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
+        evaluation_error: str | None = None
         if args.evaluator_image and solution_path.is_file() and result.get("solution_sha256"):
-            evaluation_result = evaluate_solution(
-                database,
-                settings.data_dir / "artifacts",
-                settings.data_dir / "runtime",
-                args.experiment,
-                result["session_id"],
-                task["id"],
-                args.subset,
-                private_path_for[task["id"]],
-                solution_path.read_bytes(),
-                args.evaluator_image,
-                calibrated=args.calibrated,
-                parallel=1,
-            )
+            try:
+                evaluation_result = evaluate_solution(
+                    database,
+                    settings.data_dir / "artifacts",
+                    settings.data_dir / "runtime",
+                    args.experiment,
+                    result["session_id"],
+                    task["id"],
+                    args.subset,
+                    private_path_for[task["id"]],
+                    solution_path.read_bytes(),
+                    args.evaluator_image,
+                    calibrated=args.calibrated,
+                    parallel=1,
+                )
+            except EvaluationError as error:
+                # The failed evaluation is already recorded as not_evaluated with its error.
+                # Keep the campaign running; an unevaluable task is not a model failure.
+                evaluation_error = str(error)
         attempts = database.slot_attempts(slot["id"])
         infrastructure = result.get("termination") in {"process_restart", "telemetry_persistence_failure"}
         if infrastructure and len(attempts) <= 1 and args.phase in {"main", "exploratory", "pilot"}:
             database.mark_slot_retry_pending(slot["id"])
-        results.append({"slot_id": slot["id"], **result, "evaluation": evaluation_result})
+        results.append({"slot_id": slot["id"], **result, "evaluation": evaluation_result,
+                        "evaluation_error": evaluation_error})
     _print({"status": "finished", "experiment_id": args.experiment, "sessions": len(results),
             "coverage": database.coverage(), "results": results})
     return 0

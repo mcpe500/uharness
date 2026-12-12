@@ -21,6 +21,9 @@ from .util import new_id, sha256_bytes, sha256_file, utc_now
 from .resources import ResourceSampler
 
 
+CODEX_SANDBOX_MODE = "danger-full-access"
+
+
 @dataclass(frozen=True)
 class RunnerEnvironment:
     provider_key: str
@@ -44,6 +47,7 @@ class SessionRunner:
         if "__UHARNESS_SESSION_TOKEN__" not in template and "env_key" not in template:
             raise RuntimeError("invalid Codex configuration template")
         config = template.replace("http://gateway:8080/v1", environment.gateway_url)
+        config = config.replace("__UHARNESS_CODEX_SANDBOX_MODE__", CODEX_SANDBOX_MODE)
         (root / "config.toml").write_text(config, encoding="utf-8")
         model_catalog = environment.validated_model_catalog
         if not model_catalog.is_file() or model_catalog.is_symlink():
@@ -74,7 +78,7 @@ class SessionRunner:
             "--workdir", "/workspace",
             environment.agent_image,
             "codex", "exec", "--json", "--skip-git-repo-check",
-            "--sandbox", "workspace-write", "-o", "/home/codex/final-message.txt", "-",
+            "--sandbox", CODEX_SANDBOX_MODE, "-o", "/home/codex/final-message.txt", "-",
         ]
 
     def run_session(
@@ -111,6 +115,7 @@ class SessionRunner:
             "retry_of": retry_of,
             "codex_version": self.settings.codex_version,
             "codex_npm_integrity": self.settings.codex_npm_integrity,
+            "codex_sandbox_mode": CODEX_SANDBOX_MODE,
             "mode": self.settings.mode,
             "model": self.settings.model,
             "provider_base_url": self.settings.provider_base_url,

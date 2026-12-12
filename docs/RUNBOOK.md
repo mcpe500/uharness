@@ -81,6 +81,12 @@ docker pull bigcodebench/bigcodebench-evaluate:latest
 
 The agent image installs Codex CLI `0.175.0`, Node.js 22, Python 3.12, and git. It does not contain the Z.ai API key.
 
+The runner uses Codex `danger-full-access` inside the hardened agent container.
+This disables Codex's internal sandbox: Docker remains the isolation boundary.
+The runner records `codex_sandbox_mode` in session metadata and the experiment
+configuration hash. Use a new experiment ID for this mode; existing experiments
+without a matching recorded mode cannot be continued under it.
+
 ## 5. Prepare pinned benchmark datasets
 
 Export the configuration before running the CLI. Compose reads `.env` itself,

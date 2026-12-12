@@ -6,7 +6,8 @@ model_catalog_json = "/home/codex/models.json"
 model_reasoning_effort = "max"
 model_reasoning_summary = "none"
 approval_policy = "never"
-sandbox_mode = "workspace-write"
+# The runner selects the recorded sandbox mode when rendering this template.
+sandbox_mode = "__UHARNESS_CODEX_SANDBOX_MODE__"
 check_for_update_on_startup = false
 cli_auth_credentials_store = "ephemeral"
 history.persistence = "save-all"

@@ -17,7 +17,7 @@ from .config import Settings, read_secret_file
 from .dataset import agent_prompt, prepare_dataset
 from .evaluation import evaluate_solution
 from .providers import live as live_provider
-from .runner import RunnerEnvironment, SessionRunner
+from .runner import CODEX_SANDBOX_MODE, RunnerEnvironment, SessionRunner
 from .storage.database import Database
 from .storage.publication import Publisher
 from .util import new_id, utc_now
@@ -330,9 +330,10 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     _validate_run_authorization(args, len(rows))
     replications = args.replications or int(config.get("replications", 1))
     database = _database(settings)
-    if args.command == "resume" and database.experiment(args.experiment) is None:
+    experiment = database.experiment(args.experiment)
+    if args.command == "resume" and experiment is None:
         raise RuntimeError("cannot resume an experiment that does not exist")
-    if database.experiment(args.experiment) is None:
+    if experiment is None:
         configuration = {
             "experiment_id": args.experiment,
             "phase": args.phase,
@@ -342,6 +343,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             "model": settings.model,
             "codex_version": settings.codex_version,
             "codex_npm_integrity": settings.codex_npm_integrity,
+            "codex_sandbox_mode": CODEX_SANDBOX_MODE,
             "reasoning_effort": "max",
             "reasoning_summary": "none",
             "provider_request_retries": 0,
@@ -362,8 +364,15 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             settings.dataset_revision, dataset_manifest["source_parquet"]["sha256"], int(os.environ.get("UHARNESS_RANDOM_SEED", "0")),
             settings.protocol_version,
         )
-    elif args.phase != database.experiment(args.experiment)["phase"]:
-        raise RuntimeError("phase differs from the recorded experiment configuration")
+    else:
+        if args.phase != experiment["phase"]:
+            raise RuntimeError("phase differs from the recorded experiment configuration")
+        recorded = database.query(
+            "SELECT canonical_json FROM configurations WHERE hash=?",
+            (experiment["configuration_hash"],),
+        )
+        if not recorded or json.loads(recorded[0]["canonical_json"]).get("codex_sandbox_mode") != CODEX_SANDBOX_MODE:
+            raise RuntimeError("Codex sandbox mode differs from or is missing in the recorded configuration; use a new experiment ID")
 
     active = database.query(
         "SELECT id FROM run_slots WHERE experiment_id=? AND state='running' LIMIT 1",

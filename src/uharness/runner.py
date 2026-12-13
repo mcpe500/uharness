@@ -245,7 +245,10 @@ class SessionRunner:
             state, termination = "failed", "solution_missing"
         else:
             state, termination = "completed", "codex_exit"
-        self.database.finish_session(session_id, state, termination, "incomplete" if telemetry_failed else "complete", duration_ms=duration_ms)
+        self.database.finish_session(
+            session_id, state, termination, "incomplete" if telemetry_failed else "complete", duration_ms=duration_ms,
+            slot_state="completed" if termination == "solution_missing" else None,
+        )
         summary = {
             "session_id": session_id,
             "state": state,

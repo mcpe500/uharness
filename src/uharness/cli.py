@@ -22,6 +22,9 @@ from .storage.database import Database
 from .storage.publication import Publisher
 from .util import new_id, utc_now
 
+# Stop after this many consecutive sessions without a solution file.
+MAX_CONSECUTIVE_NO_SOLUTION = 3
+
 
 def _settings(args: argparse.Namespace) -> Settings:
     settings = Settings.from_env()
@@ -394,9 +397,12 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     task_map = {row["id"]: row for row in rows}
     private_path_for = {row["id"]: private_paths[row["id"]] for row in rows if row["id"] in private_paths}
     results = []
+    consecutive_no_solution = 0
+    database.finalize_no_solution_slots(args.experiment)
     while True:
         if _stop_requested(settings, args.experiment):
-            _print({"status": "stopped", "experiment_id": args.experiment, "completed_sessions": len(results)})
+            _print({"status": "stopped", "experiment_id": args.experiment, "completed_sessions": len(results),
+                    "experiment": database.experiment_summary(args.experiment)})
             return 0
         slot = database.next_slot(args.experiment)
         if slot is None:
@@ -406,16 +412,34 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             raise RuntimeError(f"durable slot references unknown task {slot['task_id']}")
         result = runner.run_session(args.experiment, slot, task, environment=environment)
         evaluation_result = None
-        if result.get("solution_sha256") is None:
+        if result.get("state") == "telemetry_failed":
+            # Fail-closed: durable recording is broken, so stop spending provider credit.
             _print({
                 "status": "blocked",
-                "reason": result.get("termination", "solution_missing"),
+                "reason": "telemetry_persistence_failure",
                 "experiment_id": args.experiment,
                 "slot_id": slot["id"],
                 "session_id": result["session_id"],
-                "message": "No usable solution.py was captured; no further tasks were started.",
+                "experiment": database.experiment_summary(args.experiment),
             })
             return 1
+        if result.get("solution_sha256") is None:
+            # One task without a solution is a final failed attempt, not a campaign failure.
+            # Several in a row point to a broken pipeline, so stop spending provider credit.
+            consecutive_no_solution += 1
+            if consecutive_no_solution >= MAX_CONSECUTIVE_NO_SOLUTION:
+                _print({
+                    "status": "blocked",
+                    "reason": "consecutive_sessions_without_solution",
+                    "count": consecutive_no_solution,
+                    "experiment_id": args.experiment,
+                    "slot_id": slot["id"],
+                    "session_id": result["session_id"],
+                    "experiment": database.experiment_summary(args.experiment),
+                })
+                return 1
+        else:
+            consecutive_no_solution = 0
         solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
         evaluation_error: str | None = None
         if args.evaluator_image and solution_path.is_file() and result.get("solution_sha256"):
@@ -445,6 +469,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         results.append({"slot_id": slot["id"], **result, "evaluation": evaluation_result,
                         "evaluation_error": evaluation_error})
     _print({"status": "finished", "experiment_id": args.experiment, "sessions": len(results),
+            "experiment": database.experiment_summary(args.experiment),
             "coverage": database.coverage(), "results": results})
     return 0
 

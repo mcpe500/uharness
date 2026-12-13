@@ -142,6 +142,15 @@ Expected stop-and-fix points:
 - Evaluator failures are recorded separately from code failures.
 - Missing provider usage stays incomplete, never zero.
 - Failed sessions are retained, not overwritten.
+- A session that ends without `solution.py` is recorded as `failed` with termination
+  `solution_missing`. Its slot is complete and it is reported under `no_solution`; it
+  is not evaluated and not retried. The campaign stops only after three consecutive
+  sessions without a solution, or immediately when telemetry persistence fails.
+- A task whose reference answer fails evaluator validation is reported as
+  `not_evaluated` with its error. It is neither a pass nor a fail.
+- `resume` closes slots left incomplete by an earlier `solution_missing` session and
+  continues with pending slots. The final summary reports counts for the whole
+  experiment: `pass`, `fail`, `no_solution`, and slot states.
 
 ## 7. Validate the live provider gate separately
 

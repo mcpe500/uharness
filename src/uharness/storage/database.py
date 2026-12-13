@@ -414,7 +414,7 @@ class Database:
 
     def finish_session(
         self, session_id: str, state: str, termination: str, telemetry_status: str = "complete",
-        duration_ms: int | None = None,
+        duration_ms: int | None = None, slot_state: str | None = None,
     ) -> None:
         with self.transaction() as connection:
             session = connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
@@ -426,10 +426,60 @@ class Database:
                    telemetry_status=? WHERE id=?""",
                 (ended_at, duration_ms, state, termination, telemetry_status, session_id),
             )
-            slot_state = "completed" if state in {"completed", "evaluated"} else "incomplete"
+            if slot_state is None:
+                slot_state = "completed" if state in {"completed", "evaluated"} else "incomplete"
             connection.execute(
                 "UPDATE run_slots SET state=? WHERE id=?", (slot_state, session["slot_id"])
             )
+
+    def finalize_no_solution_slots(self, experiment_id: str) -> int:
+        """Close slots whose latest finished session ended without a solution.
+
+        The attempt is final under the one-shot protocol, so the slot is processed.
+        """
+        with self.transaction() as connection:
+            rows = connection.execute(
+                """SELECT s.slot_id FROM sessions s JOIN run_slots r ON r.id=s.slot_id
+                   WHERE r.experiment_id=? AND r.state='incomplete' AND s.termination='solution_missing'
+                     AND s.ended_at IS NOT NULL
+                     AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=s.slot_id)""",
+                (experiment_id,),
+            ).fetchall()
+            for row in rows:
+                connection.execute("UPDATE run_slots SET state='completed' WHERE id=?", (row["slot_id"],))
+            return len(rows)
+
+    def experiment_summary(self, experiment_id: str) -> dict[str, Any]:
+        """Outcome tally scoped to one experiment."""
+        slot_states = {
+            row["state"]: row["count"]
+            for row in self.query(
+                "SELECT state,COUNT(*) AS count FROM run_slots WHERE experiment_id=? GROUP BY state",
+                (experiment_id,),
+            )
+        }
+        outcomes = {
+            row["outcome"]: row["count"]
+            for row in self.query(
+                """SELECT e.outcome AS outcome,COUNT(DISTINCT s.id) AS count FROM evaluations e
+                   JOIN sessions s ON s.id=e.session_id JOIN run_slots r ON r.id=s.slot_id
+                   WHERE r.experiment_id=? AND e.outcome IN ('pass','fail')
+                   GROUP BY e.outcome""",
+                (experiment_id,),
+            )
+        }
+        no_solution = self.query(
+            """SELECT COUNT(*) AS count FROM sessions s JOIN run_slots r ON r.id=s.slot_id
+               WHERE r.experiment_id=? AND s.termination='solution_missing'""",
+            (experiment_id,),
+        )[0]["count"]
+        return {
+            "planned_slots": sum(slot_states.values()),
+            "slots": slot_states,
+            "pass": outcomes.get("pass", 0),
+            "fail": outcomes.get("fail", 0),
+            "no_solution": no_solution,
+        }
 
     def reconcile_stale(self, experiment_id: str) -> list[str]:
         """Mark interrupted sessions without inventing outcomes or retrying silently."""

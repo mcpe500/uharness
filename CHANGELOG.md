@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file. The format follows Keep a Changelog.
 
+## Unreleased
+
+- Require full offline reference evidence, an explicit frozen plan and runtime identity checks before scored sessions.
+- Record attempt provenance, terminal response failures, HTTP and stream errors, and incomplete usage independently.
+- Disable web search and derive agent Python package pins from the pinned evaluator's installed metadata.
+- Add scoped exports with all session revisions, independent assessment and usage summaries, and synthetic offline fixtures.
+
 ## [0.1.0] — 2026-12-11
 
 ### Changed

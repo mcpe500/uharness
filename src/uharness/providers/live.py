@@ -28,7 +28,7 @@ class ProviderGate:
         return ProviderFacts(
             endpoint=OFFICIAL_ZAI_RESPONSES_BASE_URL,
             model=BASELINE_MODEL if self.model_verified else "unknown",
-            coding_plan_permission_verified=self.endpoint_verified and self.model_verified,
+            coding_plan_permission_verified=False,  # API acceptance is not policy approval.
             live_streaming_verified=self.streaming_verified,
             live_tools_verified=False,
             live_usage_verified=self.usage_verified,
@@ -108,6 +108,7 @@ def validate_live(base_url: str, api_key: str, record_path: Path) -> dict[str, A
 
     result = {
         "schema_version": "uharness.provider-gate.v1",
+        "model": BASELINE_MODEL,
         "checked_at": utc_now(),
         "endpoint": OFFICIAL_ZAI_RESPONSES_BASE_URL,
         "probe_cost_recorded": False,
@@ -126,10 +127,11 @@ def validate_live(base_url: str, api_key: str, record_path: Path) -> dict[str, A
     )
     if not all(check["status"] == "passed" for check in result["checks"].values()):
         result["blocker"] = "live provider gate failed; paid campaigns remain blocked"
-    record_directory = record_path if record_path.is_dir() else record_path.parent
+    record_directory = record_path
     record_directory.mkdir(parents=True, exist_ok=True)
-    atomic_json(record_directory / f"provider-gate-{new_id('record')}.json", result, overwrite=False)
-    result["record_path"] = str(record_directory)
+    path = record_directory / f"provider-gate-{new_id('record')}.json"
+    atomic_json(path, result, overwrite=False)
+    result["record_path"] = str(path)
     return result
 
 

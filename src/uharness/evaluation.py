@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,13 @@ from typing import Any
 from .storage.artifacts import SessionArtifacts
 from .storage.database import Database
 from .util import canonical_bytes, sha256_bytes, sha256_file, utc_now
+
+EVALUATOR = "bigcodebench/bigcodebench-evaluate@sha256:a3cd34ec3840a49d6b7afb240f4bdd47c350bc5991043fd0a91773830f7cd405"
+EVALUATOR_SETTINGS = {
+    "package_version": "0.2.5", "source_revision": "09dd993f46c3fbf3a799465bb96d524edcb0b199",
+    "execution": "local", "calibrated": True, "pass_k": "1", "parallel": 1,
+    "min_time_limit": 1, "max_as_limit_mb": 5120, "max_data_limit_mb": 5120, "max_stack_limit_mb": 10,
+}
 
 
 class EvaluationError(RuntimeError):
@@ -28,11 +35,9 @@ def resolved_image_digest(image: str) -> str:
         text=True,
     )
     references = json.loads(result.stdout)
-    repository = image.split(":", 1)[0].split("@", 1)[0]
-    matching = [reference for reference in references if reference.startswith(f"{repository}@sha256:")]
-    if not matching:
-        raise EvaluationError(f"official evaluator image has no repository digest: {image}")
-    return matching[0]
+    if image != EVALUATOR or image not in (references or []):
+        raise EvaluationError("the pinned official evaluator digest is required")
+    return image
 
 
 def _find_result(work: Path) -> tuple[Path, Path]:
@@ -41,6 +46,64 @@ def _find_result(work: Path) -> tuple[Path, Path]:
     if len(results) != 1 or len(pass_rates) != 1:
         raise EvaluationError("official evaluator did not produce exactly one result and pass-rate file")
     return results[0], pass_rates[0]
+
+
+def _execute(work: Path, private_records: Path, task_id: str, subset: str, solution: bytes,
+             image_reference: str) -> tuple[list[str], subprocess.CompletedProcess[bytes]]:
+    sample = {"task_id": task_id, "solution": solution.decode("utf-8"), "raw_solution": solution.decode("utf-8")}
+    (work / "samples.jsonl").write_bytes(canonical_bytes(sample) + b"\n")
+    command = [
+        "docker", "run", "--pull=never", "--rm", "--network", "none", "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
+        "--memory", "3g", "--cpus", "1.5", "--tmpfs", "/tmp:rw,nosuid,size=512m",
+        "--volume", f"{work.resolve()}:/app/work:rw",
+        "--volume", f"{private_records.resolve()}:/app/dataset/private-records.jsonl:ro",
+        "--env", "BIGCODEBENCH_OVERRIDE_PATH=/app/dataset/private-records.jsonl",
+        "--env", "HF_HUB_OFFLINE=1", "--env", "DATASETS_OFFLINE=1",
+        "--env", "XDG_CACHE_HOME=/app/work/cache", "--workdir", "/app/work",
+        image_reference,
+        "--execution", "local", "--split", "instruct", "--subset", subset,
+        "--samples", "/app/work/samples.jsonl", "--selective_evaluate", task_id,
+        # Fire parses a bare 1 as an integer, which BigCodeBench 0.2.5 cannot iterate.
+        "--pass_k", '"1"', "--parallel", "1",
+    ]
+    for key in ("min_time_limit", "max_as_limit_mb", "max_data_limit_mb", "max_stack_limit_mb"):
+        command.extend(["--" + key.removesuffix("_mb"), str(EVALUATOR_SETTINGS[key])])
+    command.extend(["--resume=false", "--calibrated"])
+    return command, subprocess.run(command, capture_output=True, timeout=24 * 60 * 60)
+
+
+def _result(raw: dict[str, Any], rates: dict[str, Any], task_id: str) -> dict[str, Any]:
+    if task_id in rates.get("failed_tasks", []) or rates.get("gt_pass_rate") != 1:
+        raise EvaluationError("ground-truth validation failed for this task")
+    results = raw.get("eval", {}).get(task_id, [])
+    if len(results) != 1 or results[0].get("status") not in {"pass", "fail", "timeout"}:
+        raise EvaluationError("missing or ambiguous official result")
+    return results[0]
+
+
+def validate_references(root: Path, records: Path, ids: list[str], subset: str) -> dict[str, str]:
+    """Use the same invocation and limits as scoring. Keep reference code out of exports."""
+    root.mkdir(parents=True, exist_ok=True)
+    tasks = {t["task_id"]: t for t in map(json.loads, records.read_bytes().splitlines())}
+    outcomes = {}
+    for task_id in ids:
+        task = tasks[task_id]
+        reference = (task["code_prompt"] + task["canonical_solution"]).encode()
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            work = Path(directory)
+            work.chmod(0o770)
+            _, process = _execute(work, records, task_id, subset, reference, EVALUATOR)
+            if process.returncode:
+                raise EvaluationError(f"reference evaluator exited with status {process.returncode}")
+            raw, rates = _find_result(work)
+            stats = json.loads(rates.read_bytes())
+            if task_id in stats.get("failed_tasks", []) or stats.get("gt_pass_rate") == 0:
+                outcomes[task_id] = "failed"
+            else:
+                item = _result(json.loads(raw.read_bytes()), stats, task_id)
+                outcomes[task_id] = "passed" if item["status"] == "pass" else "failed"
+    return outcomes
 
 
 def evaluate_solution(
@@ -55,12 +118,7 @@ def evaluate_solution(
     solution: bytes,
     evaluator_image: str,
     *,
-    parallel: int = 1,
-    calibrated: bool = True,
-    min_time_limit: int = 1,
-    max_as_limit_mb: int = 5120,
-    max_data_limit_mb: int = 5120,
-    max_stack_limit_mb: int = 10,
+    records_sha256: str,
 ) -> dict[str, Any]:
     """Run only after Codex exits; hidden tests never enter the agent mount namespace."""
     session = database.session(session_id)
@@ -76,39 +134,23 @@ def evaluate_solution(
     work.mkdir(parents=True, exist_ok=False)
     original_hash = sha256_bytes(solution)
     artifacts.write_bytes("original-solution.py", solution, "text/x-python")
-    sample = {"task_id": task_id, "solution": solution.decode("utf-8"), "raw_solution": solution.decode("utf-8")}
-    (work / "samples.jsonl").write_bytes(canonical_bytes(sample) + b"\n")
-    image_reference = resolved_image_digest(evaluator_image)
-    command = [
-        "docker", "run", "--rm", "--network", "none", "--read-only",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
-        "--memory", "3g", "--cpus", "1.5", "--tmpfs", "/tmp:rw,nosuid,size=512m",
-        "--volume", f"{work.resolve()}:/app/work:rw",
-        "--volume", f"{private_records.resolve()}:/app/dataset/private-records.jsonl:ro",
-        "--env", "BIGCODEBENCH_OVERRIDE_PATH=/app/dataset/private-records.jsonl",
-        "--env", "HF_HUB_OFFLINE=1", "--env", "DATASETS_OFFLINE=1",
-        "--env", "XDG_CACHE_HOME=/app/work/cache", "--workdir", "/app/work",
-        image_reference,
-        "--execution", "local", "--split", "instruct", "--subset", subset,
-        "--samples", "/app/work/samples.jsonl", "--selective_evaluate", task_id,
-        # Fire parses a bare 1 as an integer, which BigCodeBench 0.2.5 cannot iterate.
-        "--pass_k", '"1"', "--parallel", str(parallel),
-        "--min_time_limit", str(min_time_limit), "--max_as_limit", str(max_as_limit_mb),
-        "--max_data_limit", str(max_data_limit_mb), "--max_stack_limit", str(max_stack_limit_mb),
-        "--resume=false",
-    ]
-    if calibrated:
-        command.append("--calibrated")
+    image_reference = evaluator_image
+    command: list[str] = []
+    return_code = None
+    raw_ref = None
     started = time.monotonic()
-    process = subprocess.run(command, capture_output=True, timeout=24 * 60 * 60)
-    duration_ms = int((time.monotonic() - started) * 1000)
-    artifacts.write_bytes("evaluator-stdout.log", process.stdout, "text/plain")
-    artifacts.write_bytes("evaluator-stderr.log", process.stderr, "text/plain")
     infrastructure_error = None
     raw_result: dict[str, Any] = {}
     pass_at_k: dict[str, Any] = {}
     outcome = "not_evaluated"
     try:
+        if sha256_file(private_records) != records_sha256:
+            raise EvaluationError("private records changed after validation")
+        resolved_image_digest(image_reference)
+        command, process = _execute(work, private_records, task_id, subset, solution, image_reference)
+        return_code = process.returncode
+        artifacts.write_bytes("evaluator-stdout.log", process.stdout, "text/plain")
+        artifacts.write_bytes("evaluator-stderr.log", process.stderr, "text/plain")
         if process.returncode != 0:
             raise EvaluationError(f"official evaluator exited with status {process.returncode}")
         result_path, pass_path = _find_result(work)
@@ -116,17 +158,12 @@ def evaluate_solution(
         pass_at_k = json.loads(pass_path.read_text(encoding="utf-8"))
         artifacts.write_bytes("raw-eval-results.json", result_path.read_bytes(), "application/json")
         artifacts.write_bytes("pass-at-k.json", pass_path.read_bytes(), "application/json")
-        task_results = raw_result.get("eval", {}).get(task_id, [])
-        if len(task_results) != 1:
-            raise EvaluationError(f"expected one evaluator result for {task_id}")
-        evaluated_solution = task_results[0].get("solution")
+        raw_ref = "raw-eval-results.json"
+        item = _result(raw_result, pass_at_k, task_id)
+        evaluated_solution = item.get("solution")
         if isinstance(evaluated_solution, str):
             artifacts.write_text("evaluated-solution.py", evaluated_solution)
-        if task_id in pass_at_k.get("failed_tasks", []):
-            raise EvaluationError("ground-truth validation failed for this task")
-        if pass_at_k.get("gt_pass_rate") != 1:
-            raise EvaluationError(f"ground-truth pass rate is not 1: {pass_at_k.get('gt_pass_rate')!r}")
-        outcome = "pass" if task_results[0].get("status") == "pass" else "fail"
+        outcome = "pass" if item["status"] == "pass" else "fail"
     except Exception as error:
         infrastructure_error = str(error)
 
@@ -140,11 +177,11 @@ def evaluate_solution(
         "solution_sha256": original_hash,
         "outcome": outcome,
         "infrastructure_error": infrastructure_error,
-        "calibrated": calibrated,
-        "duration_ms": duration_ms,
-        "process_returncode": process.returncode,
+        "calibrated": True,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "process_returncode": return_code,
         "pass_at_k": pass_at_k or None,
-        "command": command[:-1] if calibrated else command,
+        "command": command,
         "created_at": utc_now(),
     }
     artifacts.write_json("evaluation.json", evaluation)
@@ -156,7 +193,7 @@ def evaluate_solution(
         original_hash,
         outcome,
         evaluation,
-        "raw-eval-results.json",
+        raw_ref,
         image_digest=image_reference,
         infrastructure_error=infrastructure_error,
     )

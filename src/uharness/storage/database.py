@@ -232,6 +232,10 @@ class Database:
         self.connection.execute("PRAGMA busy_timeout=5000")
         with self._lock:
             self.connection.executescript(SCHEMA)
+            columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(model_calls)")}
+            for name, kind in (("http_status", "INTEGER"), ("error_type", "TEXT")):
+                if name not in columns:
+                    self.connection.execute(f"ALTER TABLE model_calls ADD COLUMN {name} {kind}")
             self.connection.execute("PRAGMA user_version=1")
             self.connection.execute(
                 "INSERT OR IGNORE INTO metadata(key,value) VALUES ('contract_version',?)",
@@ -288,6 +292,9 @@ class Database:
     ) -> str:
         configuration_bytes = canonical_bytes(configuration)
         configuration_hash = sha256_bytes(configuration_bytes)
+        excluded = set(configuration.get("not_evaluated_ids", []))
+        if excluded and (phase != "exploratory" or not configuration.get("exception_approval")):
+            raise ValueError("unauthorized reference exception")
         with self.transaction() as connection:
             connection.execute(
                 "INSERT INTO configurations(hash,canonical_json,created_at) VALUES(?,?,?)",
@@ -328,13 +335,14 @@ class Database:
                     connection.execute(
                         """INSERT INTO run_slots(
                             id,experiment_id,task_id,configuration_hash,replication,state,created_at
-                        ) VALUES(?,?,?,?,?,'pending',?)""",
+                        ) VALUES(?,?,?,?,?,?,?)""",
                         (
                             slot_id,
                             experiment_id,
                             task["id"],
                             configuration_hash,
                             replication,
+                            "not_evaluated" if task["id"] in excluded else "pending",
                             utc_now(),
                         ),
                     )
@@ -363,7 +371,8 @@ class Database:
         return rows[0] if rows else None
 
     def start_session(
-        self, slot_id: str, *, retry_of: str | None = None, token_hash: str | None = None
+        self, slot_id: str, *, retry_of: str | None = None, token_hash: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self.transaction() as connection:
             slot = connection.execute("SELECT * FROM run_slots WHERE id=?", (slot_id,)).fetchone()
@@ -396,6 +405,7 @@ class Database:
                     token_hash,
                 ),
             )
+            connection.execute("UPDATE sessions SET metadata_json=? WHERE id=?", (json.dumps(metadata or {}), session_id))
             connection.execute("UPDATE run_slots SET state='running' WHERE id=?", (slot_id,))
         return self.session(session_id)
 
@@ -415,6 +425,7 @@ class Database:
     def finish_session(
         self, session_id: str, state: str, termination: str, telemetry_status: str = "complete",
         duration_ms: int | None = None, slot_state: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         with self.transaction() as connection:
             session = connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
@@ -426,6 +437,8 @@ class Database:
                    telemetry_status=? WHERE id=?""",
                 (ended_at, duration_ms, state, termination, telemetry_status, session_id),
             )
+            if metadata is not None:
+                connection.execute("UPDATE sessions SET metadata_json=? WHERE id=?", (json.dumps(metadata), session_id))
             if slot_state is None:
                 slot_state = "completed" if state in {"completed", "evaluated"} else "incomplete"
             connection.execute(
@@ -449,6 +462,12 @@ class Database:
                 connection.execute("UPDATE run_slots SET state='completed' WHERE id=?", (row["slot_id"],))
             return len(rows)
 
+    def has_evaluation_error(self, experiment_id: str) -> bool:
+        return bool(self.query(
+            """SELECT 1 FROM sessions s JOIN run_slots r ON r.id=s.slot_id
+               WHERE r.experiment_id=? AND s.state IN ('evaluation_error','completed') LIMIT 1""",
+            (experiment_id,)))
+
     def experiment_summary(self, experiment_id: str) -> dict[str, Any]:
         """Outcome tally scoped to one experiment."""
         slot_states = {
@@ -463,14 +482,17 @@ class Database:
             for row in self.query(
                 """SELECT e.outcome AS outcome,COUNT(DISTINCT s.id) AS count FROM evaluations e
                    JOIN sessions s ON s.id=e.session_id JOIN run_slots r ON r.id=s.slot_id
-                   WHERE r.experiment_id=? AND e.outcome IN ('pass','fail')
+                   WHERE r.experiment_id=? AND e.outcome IN ('pass','fail','not_evaluated')
+                   AND e.revision=s.revision
+                   AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=s.slot_id)
                    GROUP BY e.outcome""",
                 (experiment_id,),
             )
         }
         no_solution = self.query(
             """SELECT COUNT(*) AS count FROM sessions s JOIN run_slots r ON r.id=s.slot_id
-               WHERE r.experiment_id=? AND s.termination='solution_missing'""",
+               WHERE r.experiment_id=? AND s.termination='solution_missing'
+               AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=s.slot_id)""",
             (experiment_id,),
         )[0]["count"]
         return {
@@ -478,7 +500,13 @@ class Database:
             "slots": slot_states,
             "pass": outcomes.get("pass", 0),
             "fail": outcomes.get("fail", 0),
+            "not_evaluated": outcomes.get("not_evaluated", 0) + slot_states.get("not_evaluated", 0),
+            "reference_exceptions": slot_states.get("not_evaluated", 0),
             "no_solution": no_solution,
+            "terminations": {row["termination"]: row["n"] for row in self.query(
+                """SELECT s.termination, COUNT(*) AS n FROM sessions s JOIN run_slots r ON r.id=s.slot_id
+                   WHERE r.experiment_id=? AND s.termination IS NOT NULL GROUP BY s.termination""", (experiment_id,))},
+            "usage": self.usage_summary(experiment_id),
         }
 
     def reconcile_stale(self, experiment_id: str) -> list[str]:
@@ -552,7 +580,7 @@ class Database:
             "provider_request_id", "model_returned", "ended_at", "duration_ms", "status",
             "invocation_status", "finish_reason", "input_tokens", "output_tokens", "cached_tokens",
             "reasoning_tokens", "raw_usage_json", "usage_status", "provider_credit_usage_json",
-            "response_ref", "role",
+            "response_ref", "role", "http_status", "error_type",
         }
         unknown = set(fields) - allowed
         if unknown:
@@ -704,12 +732,24 @@ class Database:
             )
 
     def published_sessions(self) -> list[dict[str, Any]]:
-        return self.query(
+        sessions = self.query(
             """SELECT experiments.id AS experiment_id,sessions.id AS session_id,sessions.revision
                FROM sessions JOIN run_slots ON run_slots.id=sessions.slot_id
                JOIN experiments ON experiments.id=run_slots.experiment_id
                WHERE sessions.state!='running' ORDER BY sessions.started_at,sessions.id"""
         )
+        return [{**session, "revision": revision} for session in sessions
+                for revision in range(session["revision"] + 1)]
+
+    def usage_summary(self, experiment_id: str | None = None) -> dict[str, Any]:
+        row = self.query(
+            """SELECT COUNT(*) AS calls, COUNT(CASE WHEN m.usage_status!='complete' THEN 1 END) AS missing,
+                      COALESCE(SUM(m.input_tokens),0)+COALESCE(SUM(m.output_tokens),0) AS known_subtotal
+               FROM model_calls m JOIN requests q ON q.id=m.request_id
+               JOIN sessions s ON s.id=q.session_id JOIN run_slots r ON r.id=s.slot_id
+               WHERE ? IS NULL OR r.experiment_id=?""", (experiment_id, experiment_id))[0]
+        row["total"] = None if row["missing"] or not row["calls"] else row["known_subtotal"]
+        return row
 
     def coverage(self) -> dict[str, Any]:
         planned = self.query("SELECT COUNT(*) AS count FROM run_slots")[0]["count"]
@@ -722,15 +762,20 @@ class Database:
                LEFT JOIN evaluations ON evaluations.session_id=sessions.id
                WHERE sessions.state IN ('completed','evaluated') AND evaluations.id IS NULL"""
         )[0]["count"]
-        completed = self.query("SELECT COUNT(DISTINCT session_id) AS count FROM evaluations")[0]["count"]
-        failed = sum(count for state, count in states.items() if state in {"failed", "interrupted", "telemetry_failed"})
-        incomplete = sum(states.get(state, 0) for state in ("running", "interrupted", "telemetry_failed", "incomplete"))
+        counts = self.query(
+            """SELECT COUNT(CASE WHEN s.state='evaluated' THEN 1 END) AS completed,
+                      COUNT(CASE WHEN s.state IN ('failed','telemetry_failed','interrupted') THEN 1 END) AS failed
+               FROM sessions s WHERE s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=s.slot_id)""")[0]
+        completed, failed = counts["completed"], counts["failed"]
+        incomplete = planned - completed - failed
         return {
             "planned_slots": planned,
             "completed": completed,
             "incomplete": incomplete,
             "failed": failed,
             "missing_usage": missing_usage,
+            "missing_events": self.query(
+                "SELECT COUNT(*) AS n FROM telemetry_gaps WHERE type!='missing_or_partial_provider_usage'")[0]["n"],
             "evaluator_pending": evaluator_pending,
             "session_states": states,
         }

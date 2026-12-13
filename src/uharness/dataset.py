@@ -62,6 +62,7 @@ def prepare_dataset(
     split: str = "v0.1.4",
     subset: str = "hard",
     expected_sha256: str | None = None,
+    offline: bool = False,
 ) -> dict[str, Any]:
     """Download once, hash immutably, and validate task identity/count.
 
@@ -84,6 +85,8 @@ def prepare_dataset(
     raw = destination / "source.parquet"
     if raw.exists():
         actual_sha = sha256_file(raw)
+    elif offline:
+        raise DatasetError("pinned dataset is not cached; prepare it separately")
     else:
         actual_sha = _download(url, raw)
     if expected_sha256 is not None and actual_sha != expected_sha256:

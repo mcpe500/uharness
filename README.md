@@ -2,7 +2,9 @@
 
 U-Harness is a benchmark execution server. It runs Codex CLI in an isolated Docker container, forwards its OpenAI Responses traffic through a transparent telemetry gateway to the frozen baseline provider, records reproducible artifacts, evaluates generated solutions with the official BigCodeBench evaluator, and publishes authenticated read-only snapshots.
 
-This repository is under active v0.1.0 development. No benchmark campaign, live provider call, Docker build, or full test run has been completed; runtime validation remains pending.
+This repository is under active v0.1.0 development. The baseline launch gates require
+validation on the designated host. See [offline checks](docs/OFFLINE_CHECKS.md)
+before using the [runbook](docs/RUNBOOK.md). No formal task selection ships here.
 
 ## Repository roles
 
@@ -20,6 +22,7 @@ This repository is under active v0.1.0 development. No benchmark campaign, live 
 - Compressor or decompressor: none
 - Intelligent routing: none
 - Provider and stream retries: zero
+- Web search: disabled at the agent and rejected at the gateway
 - Telemetry: full and fail-closed
 
 ## Safety boundaries

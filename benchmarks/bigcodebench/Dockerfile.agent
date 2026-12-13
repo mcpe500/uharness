@@ -1,4 +1,14 @@
-FROM ubuntu:24.04
+ARG PYTHON_VERSION
+FROM bigcodebench/bigcodebench-evaluate@sha256:a3cd34ec3840a49d6b7afb240f4bdd47c350bc5991043fd0a91773830f7cd405 AS probe
+COPY --chmod=0444 benchmarks/bigcodebench/probe.py /tmp/probe.py
+RUN --network=none python3 /tmp/probe.py > /tmp/agent.lock
+
+# Supply the exact Python patch version reported by the offline probe.
+FROM node:22-bookworm-slim AS node
+FROM python:${PYTHON_VERSION}-slim-bookworm
+COPY --from=node /usr/local/ /usr/local/
+COPY --from=probe --chmod=0444 /tmp/agent.lock /opt/agent.lock
+COPY --chmod=0444 benchmarks/bigcodebench/probe.py /opt/probe.py
 
 ARG CODEX_VERSION=0.175.0
 ARG CODEX_NPM_TARBALL=https://registry.npmjs.org/@openai/codex/-/codex-0.175.0.tgz
@@ -10,13 +20,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
         git \
-        gnupg \
-        python3 \
-        python3-venv \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+        g++ diffutils libgomp1 libsndfile1 libgl1 libglib2.0-0 libgdal-dev \
+    && test "$(head -1 /opt/agent.lock)" = "# Python $(python3 -c 'import platform; print(platform.python_version(), platform.machine())')" \
+    && pip install --no-cache-dir --no-deps -r /opt/agent.lock \
+    && python3 /opt/probe.py > /tmp/installed.lock \
+    && cmp /tmp/installed.lock /opt/agent.lock \
+    && python3 -c 'import pandas, numpy, scipy, matplotlib, seaborn, sklearn' \
     && npm install -g "${CODEX_NPM_TARBALL}" \
     && codex --version | grep -qw "${CODEX_VERSION}" \
     && npm cache clean --force \

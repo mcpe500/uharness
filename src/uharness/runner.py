@@ -5,29 +5,49 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import signal
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from .config import Settings, read_secret_file
+from .config import Settings
 from .security import Redactor
 from .storage.artifacts import SessionArtifacts
 from .storage.database import Database
-from .util import new_id, sha256_bytes, sha256_file, utc_now
+from .util import new_id, sha256_bytes, utc_now
 from .resources import ResourceSampler
 
 
 CODEX_SANDBOX_MODE = "danger-full-access"
 
 
+def render_config(root: Path) -> str:
+    template = (root / "configs/codex/config.toml.template").read_text(encoding="utf-8")
+    if 'web_search = "disabled"' not in template.split("[model_providers.")[0].splitlines():
+        raise RuntimeError("search must be disabled")
+    return template.replace("__UHARNESS_CODEX_SANDBOX_MODE__", CODEX_SANDBOX_MODE)
+
+
+def termination_reason(code: int, timed_out: bool, has_file: bool, last: dict[str, Any]) -> str:
+    if timed_out:
+        return "session_timeout"
+    if code != 0:
+        if last.get("finish_reason") == "max_output_tokens":
+            return "output_budget_exhausted"
+        if last.get("status") in {"stream_interrupted", "provider_error", "transport_error",
+                                  "client_disconnected", "response_failed", "response_incomplete"}:
+            return last["status"]
+        return "codex_exit_nonzero"
+    return "codex_exit" if has_file else "solution_missing"
+
+
 @dataclass(frozen=True)
 class RunnerEnvironment:
     provider_key: str
     validated_model_catalog: Path
+    plan: dict[str, Any]
     reasoning_effort: str = "max"
     docker_network: str = "uharness-agent-internal"
     agent_image: str = "uharness-agent:0.1.0"
@@ -43,19 +63,20 @@ class SessionRunner:
         self._artifact_lock = threading.Lock()
 
     def _codex_home(self, root: Path, token: str, environment: RunnerEnvironment) -> dict[str, str]:
-        template = (self.repo_root / "configs" / "codex" / "config.toml.template").read_text(encoding="utf-8")
-        if "__UHARNESS_SESSION_TOKEN__" not in template and "env_key" not in template:
-            raise RuntimeError("invalid Codex configuration template")
-        config = template.replace("http://gateway:8080/v1", environment.gateway_url)
-        config = config.replace("__UHARNESS_CODEX_SANDBOX_MODE__", CODEX_SANDBOX_MODE)
+        config = render_config(self.repo_root)
+        if config != environment.plan["codex_config"]:
+            raise RuntimeError("effective Codex configuration changed")
         (root / "config.toml").write_text(config, encoding="utf-8")
         model_catalog = environment.validated_model_catalog
         if not model_catalog.is_file() or model_catalog.is_symlink():
             raise RuntimeError("validated model catalog is required")
-        (root / "models.json").write_bytes(model_catalog.read_bytes())
+        catalog = model_catalog.read_bytes()
+        if sha256_bytes(catalog) != environment.plan["model_catalog_sha256"]:
+            raise RuntimeError("model catalog changed")
+        (root / "models.json").write_bytes(catalog)
         return {
             "config": "codex-config.toml",
-            "model_catalog": "models.json",
+            "model_catalog": "model-catalog.json",
             "gateway_base_url": environment.gateway_url,
             "internal_token_sha256": sha256_bytes(token.encode("utf-8")),
         }
@@ -64,7 +85,7 @@ class SessionRunner:
         self, workspace: Path, codex_home: Path, environment: RunnerEnvironment, job_name: str
     ) -> list[str]:
         return [
-            "docker", "run", "-i", "--rm", "--init", "--name", job_name,
+            "docker", "run", "--pull=never", "-i", "--rm", "--init", "--name", job_name,
             "--user", f"{os.getuid()}:{os.getgid()}",
             "--network", environment.docker_network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -78,6 +99,7 @@ class SessionRunner:
             "--workdir", "/workspace",
             environment.agent_image,
             "codex", "exec", "--json", "--skip-git-repo-check",
+            "-c", 'web_search="disabled"',
             "--sandbox", CODEX_SANDBOX_MODE, "-o", "/home/codex/final-message.txt", "-",
         ]
 
@@ -94,7 +116,8 @@ class SessionRunner:
             raise RuntimeError("run the orchestrator as a non-root user so the agent is not started as root")
         token = secrets.token_urlsafe(48)
         token_hash = sha256_bytes(token.encode("utf-8"))
-        session = self.database.start_session(slot["id"], retry_of=retry_of, token_hash=token_hash)
+        identity = {"runtime": environment.plan["runtime"], "configuration_hash": slot["configuration_hash"]}
+        session = self.database.start_session(slot["id"], retry_of=retry_of, token_hash=token_hash, metadata=identity)
         session_id = session["id"]
         artifacts = SessionArtifacts(self.settings.data_dir / "artifacts", experiment_id, session_id, 0)
         runtime_root = self.settings.data_dir / "runtime" / "sessions" / session_id
@@ -108,6 +131,7 @@ class SessionRunner:
         prompt = task["prompt"]
         (workspace / "TASK.md").write_text(prompt, encoding="utf-8")
         metadata = {
+            **identity,
             "session_id": session_id,
             "experiment_id": experiment_id,
             "task_id": task["id"],
@@ -129,7 +153,9 @@ class SessionRunner:
             "config": config_snapshot,
             "workspace": "runtime-only; never published",
         }
-        artifacts.write_json("metadata.json", metadata)
+        artifacts.write_json("config.json", environment.plan)
+        artifacts.write_text("codex-config.toml", redactor.text(environment.plan["codex_config"]))
+        artifacts.write_text("model-catalog.json", redactor.text((codex_home / "models.json").read_text()))
         artifacts.write_bytes("prompt.txt", prompt.encode("utf-8"), "text/plain")
         command = self._agent_command(workspace, codex_home, environment, f"uharness-{session_id}")
         env = {
@@ -140,17 +166,22 @@ class SessionRunner:
             "UHARNESS_INTERNAL_TOKEN": token,
             "UHARNESS_SESSION_ID": session_id,
         }
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=env)
+        except OSError as error:
+            failure = {"session_id": session_id, "state": "failed", "termination": "process_start_failed",
+                       "codex_return_code": None, "error_type": type(error).__name__, "solution_sha256": None}
+            self.database.finish_session(session_id, "failed", "process_start_failed", metadata={**identity, **failure})
+            artifacts.write_json("metadata.json", {**metadata, **failure})
+            artifacts.finalize(failure)
+            raise
         if process.stdin is not None:
-            process.stdin.write(prompt.encode("utf-8"))
-            process.stdin.flush()
-            process.stdin.close()
+            try:
+                with process.stdin:
+                    process.stdin.write(prompt.encode("utf-8"))
+            except BrokenPipeError:
+                self.database.record_gap(session_id, "stdin_closed", "process exited before reading prompt")
         sampler = ResourceSampler(self.database, artifacts, runtime_root, session_id=session_id, process_id=process.pid)
         sampler.start()
         stdout_lines: list[str] = []
@@ -189,11 +220,14 @@ class SessionRunner:
         threads = [threading.Thread(target=reader), threading.Thread(target=error_reader)]
         for thread in threads:
             thread.start()
+        timed_out = False
         try:
             return_code = process.wait(timeout=environment.session_timeout_seconds)
         except subprocess.TimeoutExpired:
+            timed_out = True
             process.kill()
-            return_code = -signal.SIGKILL
+            return_code = process.wait()
+            subprocess.run(["docker", "kill", f"uharness-{session_id}"], capture_output=True)
             error_lines.append("process.timeout\n")
         for thread in threads:
             thread.join()
@@ -237,24 +271,31 @@ class SessionRunner:
 
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
         telemetry_failed = self.database.session(session_id)["telemetry_status"] == "failed"
+        calls = self.database.query(
+            """SELECT m.id,m.status,m.finish_reason,m.usage_status FROM model_calls m
+               JOIN requests r ON r.id=m.request_id WHERE r.session_id=? ORDER BY r.sequence""", (session_id,))
+        last = calls[-1] if calls else {}
+        details = {
+            **identity, "codex_return_code": return_code, "session_timeout": timed_out,
+            "last_call": last, "incomplete_usage_calls": [c["id"] for c in calls if c["usage_status"] != "complete"],
+        }
         if telemetry_failed:
             state, termination = "telemetry_failed", "telemetry_persistence_failure"
-        elif return_code != 0 and solution_bytes is None:
-            state, termination = "failed", "codex_exit_nonzero"
-        elif solution_bytes is None:
-            state, termination = "failed", "solution_missing"
         else:
-            state, termination = "completed", "codex_exit"
+            termination = termination_reason(return_code, timed_out, solution_bytes is not None, last)
+            state = "completed" if solution_bytes is not None else "failed"
+        artifacts.write_json("metadata.json", {**metadata, **details, "state": state, "termination": termination})
         self.database.finish_session(
             session_id, state, termination, "incomplete" if telemetry_failed else "complete", duration_ms=duration_ms,
             slot_state="completed" if termination == "solution_missing" else None,
+            metadata=details,
         )
         summary = {
             "session_id": session_id,
             "state": state,
             "termination": termination,
             "duration_ms": duration_ms,
-            "codex_return_code": return_code,
+            **details,
             "solution_sha256": sha256_bytes(solution_bytes) if solution_bytes is not None else None,
             "repair_rounds": self.database.repair_rounds(session_id),
             "resources": resource_summary,

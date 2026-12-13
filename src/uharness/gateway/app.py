@@ -18,7 +18,7 @@ from ..providers.zai import responses_url
 from ..security import Redactor
 from ..storage.artifacts import SessionArtifacts
 from ..storage.database import Database
-from ..telemetry.streaming import EventDeduplicator, SSEDecoder
+from ..telemetry.streaming import EventDeduplicator, SSEDecoder, SSEEvent
 from ..telemetry.usage import normalize_usage
 from ..util import canonical_bytes, new_id, sha256_bytes, utc_now
 
@@ -26,6 +26,15 @@ HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host",
 }
+
+
+def _search_tool(value: Any) -> bool:
+    """Check tool declarations and choices, never prompt text or ordinary arguments."""
+    if isinstance(value, list):
+        return any(map(_search_tool, value))
+    if isinstance(value, dict):
+        return any(_search_tool(value.get(k)) for k in ("type", "name", "function", "tools", "allowed_tools"))
+    return isinstance(value, str) and value.lower().replace("-", "_").startswith("web_search")
 
 
 def _response_headers(response: httpx.Response) -> dict[str, str]:
@@ -145,6 +154,7 @@ class Gateway:
         http_status: int | None,
         started_monotonic: float,
         response_ref: str | None,
+        error_type: str | None = None,
     ) -> None:
         fields = self._usage_fields(response)
         invocation_status = "unknown"
@@ -159,6 +169,10 @@ class Gateway:
             finish_reason = response.get("status")
             if response.get("incomplete_details"):
                 finish_reason = response["incomplete_details"].get("reason", finish_reason)
+            if isinstance(response.get("error"), dict):
+                finish_reason = response["error"].get("code") or finish_reason
+        if status == "completed" and response and response.get("status") in ("failed", "incomplete"):
+            status = "response_" + response["status"]
         self.database.update_model_call(
             call_id,
             provider_request_id=provider_id,
@@ -168,6 +182,8 @@ class Gateway:
             status=status,
             invocation_status=invocation_status,
             finish_reason=finish_reason,
+            http_status=http_status,
+            error_type=error_type,
             response_ref=response_ref,
             **fields,
         )
@@ -175,7 +191,8 @@ class Gateway:
             self.database.record_gap(
                 session_id,
                 "missing_or_partial_provider_usage",
-                f"provider usage status: {fields['usage_status']}; token total is unknown",
+                f"usage={fields['usage_status']}; status={status}; http={http_status}; "
+                f"error={error_type}; finish={finish_reason}; token total is unknown",
                 request_id,
             )
         self.database.update_request(request_id, status)
@@ -199,6 +216,10 @@ class Gateway:
             raise HTTPException(status_code=400, detail="Responses request must be a JSON object")
         if payload.get("model") != self.settings.model:
             raise HTTPException(status_code=409, detail="requested model differs from frozen baseline")
+        if (any(_search_tool(payload.get(k)) for k in ("tools", "tool_choice", "functions", "function_call", "allowed_tools"))
+                or "web_search_options" in payload or payload.get("web_search") not in (None, False, "disabled")):
+            self.database.record_gap(session["id"], "search_tool_blocked", "search disabled by protocol")
+            raise HTTPException(status_code=409, detail="search disabled by protocol")
         streaming = payload.get("stream", False)
         if not isinstance(streaming, bool):
             raise HTTPException(status_code=400, detail="stream must be boolean")
@@ -258,7 +279,7 @@ class Gateway:
                  "session_id": session["id"], "request_id": request_id, "error": type(error).__name__},
             )
             self._finalize_response(
-                session["id"], request_id, call_id, None, "transport_error", None, started, None
+                session["id"], request_id, call_id, None, "transport_error", None, started, None, type(error).__name__
             )
             await client.aclose()
             raise HTTPException(status_code=502, detail="provider transport failed; invocation outcome unknown") from error
@@ -323,9 +344,10 @@ class Gateway:
             decoder = SSEDecoder()
             deduplicator = EventDeduplicator()
             completed: dict[str, Any] | None = None
+            terminal_status = "stream_interrupted"
             response_ref: str | None = None
 
-            def state(sequence: int) -> dict[str, Any]:
+            def state() -> dict[str, Any]:
                 return {
                     "source_id": self.settings.source_id,
                     "session_id": session["id"],
@@ -333,7 +355,7 @@ class Gateway:
                 }
 
             def handle_event(event: SSEEvent, event_payload: Any) -> dict[str, Any] | None:
-                nonlocal completed
+                nonlocal completed, terminal_status
                 identity = deduplicator.identity(event, event_payload)
                 admitted = deduplicator.admit(identity, event_payload)
                 event_type = event_payload.get("type", event.event) if isinstance(event_payload, dict) else "sse"
@@ -348,7 +370,7 @@ class Gateway:
                         "provider_event_id": identity,
                         "duplicate": not admitted,
                         "payload": self.redactor.value(event_payload),
-                        **state(None),
+                        **state(),
                     },
                 )
                 self.database.record_event(
@@ -357,12 +379,15 @@ class Gateway:
                 )
                 if not admitted or not isinstance(event_payload, dict):
                     return None
-                if event_payload.get("type") == "response.completed":
+                if event_type in ("response.completed", "response.incomplete", "response.failed"):
                     candidate = event_payload.get("response")
                     if not isinstance(candidate, dict):
-                        raise ValueError("response.completed lacks response object")
-                    if completed is not None and canonical_bytes(completed) != canonical_bytes(candidate):
-                        raise ValueError("conflicting response.completed events")
+                        raise ValueError("terminal event lacks response object")
+                    status = {"response.completed": "completed", "response.failed": "response_failed",
+                              "response.incomplete": "response_incomplete"}[event_type]
+                    if completed is not None and (status != terminal_status or canonical_bytes(completed) != canonical_bytes(candidate)):
+                        raise ValueError("conflicting terminal events")
+                    terminal_status = status
                     return candidate
                 return None
 
@@ -380,15 +405,19 @@ class Gateway:
                             "type": "raw_chunk",
                             "encoding": "utf-8-lossy",
                             "data": self.redactor.text(chunk.decode("utf-8", errors="replace")),
-                            **state(chunk_number),
+                            **state(),
                         },
                     )
                     for event in decoder.feed(chunk):
+                        if event.data == "[DONE]":
+                            continue
                         candidate = handle_event(event, event.json_data())
                         if candidate is not None:
                             completed = candidate
                     yield chunk
                 for event in decoder.finish():
+                    if event.data == "[DONE]":
+                        continue
                     candidate = handle_event(event, event.json_data())
                     if candidate is not None:
                         completed = candidate
@@ -398,8 +427,8 @@ class Gateway:
                     {"status_code": upstream.status_code, "headers": self.redactor.value(dict(upstream.headers)), "response": self.redactor.value(completed)},
                 )
                 self._finalize_response(
-                    session["id"], request_id, call_id, completed, "completed",
-                    upstream.status_code, started, response_ref,
+                    session["id"], request_id, call_id, completed, terminal_status,
+                    upstream.status_code, started, response_ref, "MissingTerminalEvent" if completed is None else None,
                 )
             except asyncio.CancelledError:
                 self._finalize_response(
@@ -412,11 +441,11 @@ class Gateway:
                     artifacts.append("errors", {
                         "event_id": new_id("event"), "timestamp": utc_now(), "type": "stream.interrupted",
                         "error": type(error).__name__,
-                        **state(None),
+                        **state(),
                     })
                     self._finalize_response(
                         session["id"], request_id, call_id, completed, "stream_interrupted",
-                        upstream.status_code, started, response_ref,
+                        upstream.status_code, started, response_ref, type(error).__name__,
                     )
                 except Exception as persistence_error:
                     self.telemetry_failed(session["id"], persistence_error)

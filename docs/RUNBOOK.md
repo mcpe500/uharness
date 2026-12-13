@@ -72,14 +72,21 @@ Do not change:
 
 This checks environment variables, pinned provider identity, fail-closed policy, concurrency, Docker, Compose, and secret file modes.
 
-## 4. Build the agent image and evaluator image
+## 4. Prepare the agent image on an approved build host
+
+First follow [offline checks](OFFLINE_CHECKS.md). Use the Python patch version
+reported by the **pinned image**, not an assumed version from an upstream Dockerfile.
+Building is a separate operation requiring approval and package registry access.
 
 ```bash
-docker build -f benchmarks/bigcodebench/Dockerfile.agent -t uharness-agent:0.1.0 .
-docker pull bigcodebench/bigcodebench-evaluate:latest
+docker build --build-arg PYTHON_VERSION="${PYTHON_VERSION:?use the probe result}" \
+  -f benchmarks/bigcodebench/Dockerfile.agent -t uharness-agent:0.1.0 .
 ```
 
-The agent image installs Codex CLI `0.175.0`, Node.js 22, Python 3.12, and git. It does not contain the Z.ai API key.
+The independent agent stage receives only a package lock from the evaluator
+stage. It checks Python, architecture, dependency closure, selected imports and
+Codex version. A missing distribution or incompatible wheel is a blocker; do
+not change package versions to make a benchmark task pass.
 
 The runner uses Codex `danger-full-access` inside the hardened agent container.
 This disables Codex's internal sandbox: Docker remains the isolation boundary.
@@ -120,20 +127,31 @@ set +a
 
 The first command validates the 148 unique Hard Instruct tasks. The second prepares the non-Hard pilot data without exposing hidden tests.
 
-## 6. Run the small non-Hard pilot first
+## 6. Validate and freeze the small non-Hard pilot
+
+Run the offline checks first. The following is a launch template, **not**
+part of offline verification. Obtain separate approval before any paid step.
+Use the reviewed `reference_sha256` printed by `validate-evaluator`, the actual
+provider evidence file from section 7, and explicit confirmation that the
+provider permits this use. Confirm tool calls and continuation separately;
+the minimal streaming probe alone does not establish either.
 
 ```bash
-./scripts/uharness run \
-  --experiment bcb-nonhard-pilot-v001 \
-  --phase pilot \
-  --config configs/experiments/non-hard-pilot.yaml \
-  --subset full \
-  --exclude-hard-task-ids \
-  --limit 2 \
-  --provider-key-file /run/secrets/zai_api_key \
-  --model-catalog configs/codex/models.json \
-  --evaluator-image bigcodebench/bigcodebench-evaluate:latest \
-  --yes-i-approve-provider-usage
+pilot=(--experiment bcb-nonhard-pilot-v001 --phase pilot
+  --config configs/experiments/non-hard-pilot.yaml
+  --subset full --exclude-hard-task-ids --limit 2
+  --reference-sha256 "${REFERENCE_SHA256:?}" --provider-gate "${PROVIDER_GATE_FILE:?}"
+  --confirm-provider-policy --model-catalog configs/codex/models.json)
+./scripts/uharness freeze "${pilot[@]}"
+```
+
+`freeze` checks the local checkout, gateway container, isolated network, mounts,
+images, budget settings and evidence without calling a provider. Review and
+retain its `frozen_sha256` independently before launch. Only with authorization:
+
+```bash
+./scripts/uharness run "${pilot[@]}" --frozen-sha256 "${FROZEN_SHA256:?}" \
+  --provider-key-file "${ZAI_API_KEY_FILE:?}" --yes-i-approve-provider-usage
 ```
 
 Expected stop-and-fix points:
@@ -148,9 +166,9 @@ Expected stop-and-fix points:
   sessions without a solution, or immediately when telemetry persistence fails.
 - A task whose reference answer fails evaluator validation is reported as
   `not_evaluated` with its error. It is neither a pass nor a fail.
-- `resume` closes slots left incomplete by an earlier `solution_missing` session and
-  continues with pending slots. The final summary reports counts for the whole
-  experiment: `pass`, `fail`, `no_solution`, and slot states.
+- Use `resume` with the same arguments. Configuration drift, legacy plans
+  without provenance, and unresolved scored evaluation errors block continuation.
+  Preserve prior experiments; never rewrite historical attempts.
 
 ## 7. Validate the live provider gate separately
 
@@ -164,22 +182,16 @@ Run this only with explicit approval because it performs a minimal paid probe:
 
 Do not proceed to a paid Hard campaign unless streaming, usage, and Coding Plan permission are verified.
 
-## 8. Run the full exploratory Hard campaign only after pilot success
+## 8. Scored phases
 
-```bash
-./scripts/uharness run \
-  --experiment bcb-hard-exploratory-v001 \
-  --phase exploratory \
-  --config configs/experiments/bcb-exploratory.yaml \
-  --subset hard \
-  --provider-key-file /run/secrets/zai_api_key \
-  --model-catalog configs/codex/models.json \
-  --evaluator-image bigcodebench/bigcodebench-evaluate:latest \
-  --yes-i-approve-provider-usage \
-  --authorized-full-hard-task-set
-```
-
-This command does not start by container startup. It starts only when run manually with both authorization flags.
+No formal subset is defined here. Main and non-Hard pilot require positive
+evidence for every selected ID. No override is accepted. Only an explicitly
+approved exploratory protocol may pass `--approve-exploratory-exception APPROVAL_ID`
+to freeze and launch. Use a non-secret approval reference. Only known failed
+references become `not_evaluated` slots, with no paid attempt. Missing evidence
+cannot be waived. Full Hard still requires `--authorized-full-hard-task-set`.
+An unexpected evaluator failure during scoring persists `not_evaluated` and
+blocks further sessions. Investigate without modifying historical data.
 
 ## 9. Check, publish, and verify
 
@@ -204,11 +216,17 @@ bridge may reach the service. Recreate the service after changing Compose.
 
 ```bash
 ./scripts/uharness status --experiment bcb-nonhard-pilot-v001
+./scripts/uharness publish --experiment bcb-nonhard-pilot-v001
 ./scripts/uharness verify
-./scripts/uharness publish
 ```
 
 Publish creates a consistent SQLite snapshot, immutable content-addressed blobs, manifest, coverage, and atomic `latest.json`.
+The optional selector filters a private backup and all revisions of matching
+sessions, not the live database. `latest.json` now refers to that scoped export;
+older versions remain retrievable. Unscoped publication includes all experiments.
+`completeness` describes export files, `assessment` reports evaluation and slot
+states, and `usage` reports known subtotals separately from nullable totals.
+An export marked `final` can still contain failures or missing usage.
 
 ## 10. Pull on the laptop
 

@@ -28,6 +28,33 @@ from .database import Database
 SHA256_HEX = set("0123456789abcdef")
 
 
+def _scope_copy(snapshot: Path, experiment: str) -> None:
+    """Restrict a disposable SQLite backup, never the writer or an existing export."""
+    connection = sqlite3.connect(snapshot)
+    try:
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("CREATE TEMP TABLE keep AS SELECT id FROM run_slots WHERE experiment_id=?", (experiment,))
+        connection.execute("CREATE TEMP TABLE kept AS SELECT id FROM sessions WHERE slot_id IN keep")
+        connection.execute("CREATE TEMP TABLE calls AS SELECT id FROM requests WHERE session_id IN kept")
+        for table in ("model_calls", "request_actions"):
+            connection.execute(f"DELETE FROM {table} WHERE request_id NOT IN calls")
+        for table in ("events", "telemetry_gaps", "artifacts", "evaluations", "resources", "tool_actions", "requests"):
+            connection.execute(f"DELETE FROM {table} WHERE session_id IS NULL OR session_id NOT IN kept")
+        connection.execute("DELETE FROM sessions WHERE id NOT IN kept")
+        connection.execute("DELETE FROM run_slots WHERE id NOT IN keep")
+        connection.execute("DELETE FROM experiments WHERE id!=?", (experiment,))
+        connection.execute("DELETE FROM tasks WHERE id NOT IN (SELECT task_id FROM run_slots)")
+        connection.execute("DELETE FROM configurations WHERE hash NOT IN (SELECT configuration_hash FROM experiments)")
+        connection.execute("DELETE FROM devices WHERE id NOT IN (SELECT device_id FROM sessions WHERE device_id IS NOT NULL)")
+        connection.execute("DELETE FROM exports")
+        if connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise RuntimeError("campaign snapshot contains external references")
+        connection.commit()
+        connection.execute("VACUUM")
+    finally:
+        connection.close()
+
+
 class BlobStore:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -116,12 +143,30 @@ class Publisher:
         return manifests[:limit]
 
     def publish(
-        self, include_active: bool = False, *, allow_missing_session_manifests: bool = False
+        self, include_active: bool = False, *, allow_missing_session_manifests: bool = False,
+        experiment_id: str | None = None,
     ) -> PublishResult:
         if include_active:
             raise NotImplementedError("active checkpoint publication is not enabled in v0.1.0")
         ensure_free_disk(self.export_root, self.min_free_disk_gib)
-        sessions = self.database.published_sessions()
+        with tempfile.TemporaryDirectory(dir=self.export_root) as directory:
+            path = Path(directory) / "working.sqlite"
+            self.database.backup_to(path)
+            if experiment_id is not None:
+                _scope_copy(path, require_safe_component(experiment_id))
+            frozen = Database(path, self.database.source_id)
+            try:
+                if experiment_id is not None and not frozen.experiment(experiment_id):
+                    raise ValueError("unknown experiment")
+                if frozen.query("SELECT 1 FROM sessions WHERE state='running' LIMIT 1"):
+                    raise RuntimeError("cannot publish active sessions")
+                return self._publish_copy(frozen, experiment_id, allow_missing_session_manifests)
+            finally:
+                frozen.close()
+
+    def _publish_copy(self, frozen: Database, experiment_id: str | None,
+                      allow_missing_session_manifests: bool) -> PublishResult:
+        sessions = frozen.published_sessions()
         artifacts: list[dict[str, Any]] = []
         session_revisions = []
         missing_session_manifests = []
@@ -147,7 +192,8 @@ class Publisher:
             session_revisions.append({"experiment_id": experiment, "session_id": session_id, "revision": revision})
 
         logical = {
-            "database": self.database.logical_fingerprint(),
+            "database": frozen.logical_fingerprint(),
+            "experiment_id": experiment_id,
             "artifacts": [
                 {"path": item["path"], "sha256": item["sha256"], "bytes": item["bytes"]}
                 for item in artifacts
@@ -165,7 +211,7 @@ class Publisher:
         staging.mkdir()
         try:
             snapshot = staging / "database.sqlite"
-            self.database.backup_to(snapshot)
+            frozen.backup_to(snapshot)
             database_ref = self.blobs.add_file(snapshot)
             files = [
                 {
@@ -194,12 +240,16 @@ class Publisher:
                 "export_id": export_id,
                 "parent_export_id": previous["export_id"] if previous else None,
                 "created_at": utc_now(),
-                "watermark": self.database.watermark,
+                "watermark": frozen.watermark,
                 "completeness": "partial" if missing_session_manifests else "final",
                 "content_fingerprint": fingerprint,
-                "coverage": self.database.coverage(),
+                "experiment_id": experiment_id,
+                "assessment": {row["id"]: frozen.experiment_summary(row["id"])
+                               for row in frozen.query("SELECT id FROM experiments")},
+                "usage": frozen.usage_summary(),
+                "coverage": frozen.coverage(),
                 "database": files[0],
-                "files": files,
+                "files": files[1:],  # The database has its own reference.
                 "session_revisions": session_revisions,
                 "missing_session_manifests": missing_session_manifests,
             }

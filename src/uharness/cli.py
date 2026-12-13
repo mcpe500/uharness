@@ -17,10 +17,11 @@ from .config import Settings, read_secret_file
 from .dataset import agent_prompt, prepare_dataset
 from .evaluation import EvaluationError, evaluate_solution
 from .providers import live as live_provider
-from .runner import CODEX_SANDBOX_MODE, RunnerEnvironment, SessionRunner
+from .runner import RunnerEnvironment, SessionRunner
+from . import protocol
 from .storage.database import Database
 from .storage.publication import Publisher
-from .util import new_id, utc_now
+from .util import new_id, sha256_bytes, sha256_file, utc_now
 
 # Stop after this many consecutive sessions without a solution file.
 MAX_CONSECUTIVE_NO_SOLUTION = 3
@@ -83,12 +84,19 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--dataset-split")
     run.add_argument("--exclude-hard-task-ids", action="store_true")
     run.add_argument("--expected-sha256")
-    run.add_argument("--provider-key-file", required=True, type=Path)
-    run.add_argument("--model-catalog", type=Path, required=True)
-    run.add_argument("--agent-image", default="uharness-agent:0.1.0")
-    run.add_argument("--evaluator-image")
     run.add_argument("--calibrated", action="store_true", default=True)
     run.add_argument("--parallel", type=int, default=1)
+    commands.add_parser("validate-evaluator", parents=[run], help="Validate all selected references offline")
+    run.add_argument("--reference-sha256", required=True)
+    run.add_argument("--provider-gate", type=Path, required=True)
+    run.add_argument("--confirm-provider-policy", action="store_true")
+    run.add_argument("--approve-exploratory-exception", metavar="APPROVAL_ID")
+    run.add_argument("--model-catalog", type=Path, required=True)
+    run.add_argument("--agent-image", default="uharness-agent:0.1.0")
+    run.add_argument("--evaluator-image", default=protocol.EVALUATOR)
+    commands.add_parser("freeze", parents=[run], help="Compute a launch fingerprint without starting an agent")
+    run.add_argument("--frozen-sha256", required=True)
+    run.add_argument("--provider-key-file", required=True, type=Path)
     run.add_argument("--yes-i-approve-provider-usage", action="store_true")
     run.add_argument("--authorized-full-hard-task-set", action="store_true")
 
@@ -96,6 +104,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("resume", parents=[run], help="Resume pending durable slots after review or interruption")
 
     publish = commands.add_parser("publish", help="Publish a consistent read-only research snapshot")
+    publish.add_argument("--experiment")
     publish.add_argument("--include-active", action="store_true")
     publish.add_argument(
         "--allow-missing-session-manifests", action="store_true",
@@ -132,15 +141,19 @@ def _experiment_rows(settings: Settings, args: argparse.Namespace) -> tuple[list
         split=split,
         subset=args.subset,
         expected_sha256=args.expected_sha256,
+        offline=args.command != "prepare",
     )
     hard_ids: set[str] = set()
     if args.subset == "full" and args.exclude_hard_task_ids:
+        if settings.dataset_revision != Settings.dataset_revision or settings.dataset_split != Settings.dataset_split:
+            raise RuntimeError("pilot exclusion requires the pinned Hard dataset")
         hard_manifest = prepare_dataset(
             settings.data_dir / "trusted",
             repository="bigcode/bigcodebench-hard",
             revision=settings.dataset_revision,
             split=settings.dataset_split,
             subset="hard",
+            offline=args.command != "prepare",
         )
         hard_root = (
             settings.data_dir / "trusted" / "datasets"
@@ -180,7 +193,7 @@ def _experiment_rows(settings: Settings, args: argparse.Namespace) -> tuple[list
             "benchmark": "bigcodebench",
             "subset": args.subset,
             "split": "instruct",
-            "prompt_sha256": None,
+            "prompt_sha256": sha256_bytes(agent_prompt(task).encode()),
             "metadata": {"entry_point": task["entry_point"], "libs": task.get("libs")},
             "prompt": agent_prompt(task),
         })
@@ -206,7 +219,7 @@ def _validate_run_authorization(args: argparse.Namespace, row_count: int) -> Non
         raise RuntimeError("v0.1.0 orchestrator currently enforces concurrency one")
     if args.subset == "hard" and args.limit is None and not args.authorized_full_hard_task_set:
         raise RuntimeError("full 148-task Hard campaign requires --authorized-full-hard-task-set")
-    if args.subset == "full" and args.limit is None:
+    if args.subset == "full" and args.limit is None and args.phase != "main":
         raise RuntimeError("non-Hard pilot requires --limit")
 
 
@@ -242,7 +255,8 @@ def _status(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     _print({
         "experiment": experiment,
-        "coverage": database.coverage(),
+        "assessment": database.experiment_summary(args.experiment),
+        "source_coverage": database.coverage(),
         "stop_requested": _stop_requested(settings, args.experiment),
     })
     return 0
@@ -273,10 +287,12 @@ def _publish(args: argparse.Namespace, settings: Settings) -> int:
     result = publisher.publish(
         include_active=args.include_active,
         allow_missing_session_manifests=args.allow_missing_session_manifests,
+        experiment_id=args.experiment,
     )
     _print({"export_id": result.manifest["export_id"], "created": result.created,
             "content_fingerprint": result.manifest["content_fingerprint"],
-            "completeness": result.manifest["completeness"],
+             "completeness": result.manifest["completeness"],
+             "assessment": result.manifest["assessment"], "usage": result.manifest["usage"],
             "missing_session_manifests": result.manifest.get("missing_session_manifests", []),
             "coverage": result.manifest["coverage"]})
     return 0
@@ -293,7 +309,9 @@ def _verify(args: argparse.Namespace, settings: Settings) -> int:
     with latest_path.open("r", encoding="utf-8") as handle:
         manifest = json.load(handle)
     checked = 0
-    for entry in manifest["files"]:
+    # Older exports also listed the database in files.
+    entries = [manifest["database"], *(f for f in manifest["files"] if f != manifest["database"])]
+    for entry in entries:
         blob = export_root / "blobs" / "sha256" / entry["sha256"][:2] / entry["sha256"]
         if not blob.is_file() or blob.stat().st_size != entry["bytes"] or sha256_file(blob) != entry["sha256"]:
             _print({"status": "failed", "path": entry["path"], "sha256": entry["sha256"]})
@@ -309,6 +327,8 @@ def _verify(args: argparse.Namespace, settings: Settings) -> int:
         _print({"status": "failed", "reason": "SQLite quick_check", "result": quick_check})
         return 1
     _print({"status": "ok", "export_id": manifest["export_id"], "files": checked,
+            "completeness": manifest["completeness"], "assessment": manifest.get("assessment"),
+            "usage": manifest.get("usage"),
             "database": {"sha256": manifest["database"]["sha256"], "quick_check": quick_check},
             "coverage": manifest["coverage"]})
     return 0
@@ -330,41 +350,31 @@ def _serve(args: argparse.Namespace) -> int:
 def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     config = _experiment_config(args.config)
     rows, private_paths, dataset_manifest = _experiment_rows(settings, args)
-    _validate_run_authorization(args, len(rows))
-    replications = args.replications or int(config.get("replications", 1))
+    tasks = protocol.select_tasks(args, config, rows, dataset_manifest, settings)
+    ids = [task["id"] for task in tasks]
+    spec = protocol.binding(ids, dataset_manifest, args.phase)
+    if args.command == "validate-evaluator":
+        result = protocol.make_evidence(settings.data_dir / "trusted", spec, private_paths[ids[0]])
+        _print(result)
+        return int(bool(result["failed"]))
+    if args.command != "freeze":
+        _validate_run_authorization(args, len(rows))
+    configuration = protocol.frozen_plan(args, settings, config, spec, tasks)
+    fingerprint = protocol.digest(configuration)
+    if args.command == "freeze":
+        _print({"frozen_sha256": fingerprint, "runtime": configuration["runtime"], "task_count": len(tasks)})
+        return 0
+    if fingerprint != args.frozen_sha256:
+        raise RuntimeError("effective launch fingerprint differs from frozen plan")
+    replications = config["replications"]
     database = _database(settings)
     experiment = database.experiment(args.experiment)
     if args.command == "resume" and experiment is None:
         raise RuntimeError("cannot resume an experiment that does not exist")
     if experiment is None:
-        configuration = {
-            "experiment_id": args.experiment,
-            "phase": args.phase,
-            "mode": settings.mode,
-            "provider": settings.provider,
-            "provider_base_url": settings.provider_base_url,
-            "model": settings.model,
-            "codex_version": settings.codex_version,
-            "codex_npm_integrity": settings.codex_npm_integrity,
-            "codex_sandbox_mode": CODEX_SANDBOX_MODE,
-            "reasoning_effort": "max",
-            "reasoning_summary": "none",
-            "provider_request_retries": 0,
-            "provider_stream_retries": 0,
-            "additional_compression": False,
-            "local_slm": False,
-            "intelligent_routing": False,
-            "dataset_revision": dataset_manifest["revision"],
-            "dataset_repository": dataset_manifest["repository"],
-            "dataset_split": dataset_manifest["split"],
-            "dataset_checksum": dataset_manifest["source_parquet"]["sha256"],
-        }
-        tasks = [dict(row) for row in rows]
-        if args.limit is not None:
-            tasks = tasks[: args.limit]
         database.create_experiment(
             args.experiment, args.phase, configuration, tasks, replications,
-            settings.dataset_revision, dataset_manifest["source_parquet"]["sha256"], int(os.environ.get("UHARNESS_RANDOM_SEED", "0")),
+            dataset_manifest["revision"], dataset_manifest["source_parquet"]["sha256"], configuration["seed"],
             settings.protocol_version,
         )
     else:
@@ -374,8 +384,21 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             "SELECT canonical_json FROM configurations WHERE hash=?",
             (experiment["configuration_hash"],),
         )
-        if not recorded or json.loads(recorded[0]["canonical_json"]).get("codex_sandbox_mode") != CODEX_SANDBOX_MODE:
-            raise RuntimeError("Codex sandbox mode differs from or is missing in the recorded configuration; use a new experiment ID")
+        if (not recorded or experiment["configuration_hash"] != fingerprint
+                or experiment["protocol_version"] != settings.protocol_version
+                or experiment["random_seed"] != configuration["seed"]
+                or experiment["dataset_revision"] != dataset_manifest["revision"]
+                or experiment["dataset_checksum"] != dataset_manifest["source_parquet"]["sha256"]
+                or protocol.digest(json.loads(recorded[0]["canonical_json"])) != fingerprint):
+            raise RuntimeError("stored experiment differs from frozen plan; resume rejected")
+        slots = database.query("SELECT task_id,replication,configuration_hash FROM run_slots WHERE experiment_id=?",
+                               (args.experiment,))
+        if {(s["task_id"], s["replication"], s["configuration_hash"]) for s in slots} != {
+            (task, i, fingerprint) for task in ids for i in range(replications)
+        }:
+            raise RuntimeError("stored task set differs from frozen plan")
+        if args.phase in {"main", "pilot", "exploratory"} and database.has_evaluation_error(args.experiment):
+            raise RuntimeError("previous evaluation failure blocks continuation of this experiment")
 
     active = database.query(
         "SELECT id FROM run_slots WHERE experiment_id=? AND state='running' LIMIT 1",
@@ -391,10 +414,11 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         provider_key=read_secret_file(args.provider_key_file),
         validated_model_catalog=args.model_catalog,
         docker_network=config.get("docker_network", "uharness-agent-internal"),
-        agent_image=args.agent_image,
+        agent_image=configuration["runtime"]["agent"],
+        plan=configuration,
     )
     runner = SessionRunner(settings, database, Path(__file__).resolve().parents[2])
-    task_map = {row["id"]: row for row in rows}
+    task_map = {row["id"]: row for row in tasks}
     private_path_for = {row["id"]: private_paths[row["id"]] for row in rows if row["id"] in private_paths}
     results = []
     consecutive_no_solution = 0
@@ -410,7 +434,15 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         task = task_map.get(slot["task_id"])
         if task is None:
             raise RuntimeError(f"durable slot references unknown task {slot['task_id']}")
-        result = runner.run_session(args.experiment, slot, task, environment=environment)
+        if (task["id"] in configuration["not_evaluated_ids"] or slot["configuration_hash"] != fingerprint
+                or protocol.runtime_identity(settings, args.agent_image) != configuration["runtime"]
+                or args.model_catalog.is_symlink()
+                or sha256_file(args.model_catalog) != configuration["model_catalog_sha256"]
+                or sha256_file(private_path_for[task["id"]]) != spec["dataset"]["private_records"]["sha256"]):
+            raise RuntimeError("runtime or dataset changed before attempt")
+        prior = database.slot_attempts(slot["id"])
+        result = runner.run_session(args.experiment, slot, task, environment=environment,
+                                    retry_of=prior[-1]["id"] if prior else None)
         evaluation_result = None
         if result.get("state") == "telemetry_failed":
             # Fail-closed: durable recording is broken, so stop spending provider credit.
@@ -442,7 +474,9 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
             consecutive_no_solution = 0
         solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
         evaluation_error: str | None = None
-        if args.evaluator_image and solution_path.is_file() and result.get("solution_sha256"):
+        if result.get("solution_sha256"):
+            if not solution_path.is_file() or sha256_file(solution_path) != result["solution_sha256"]:
+                raise RuntimeError("captured solution missing or changed; evaluation blocked")
             try:
                 evaluation_result = evaluate_solution(
                     database,
@@ -455,13 +489,16 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
                     private_path_for[task["id"]],
                     solution_path.read_bytes(),
                     args.evaluator_image,
-                    calibrated=args.calibrated,
-                    parallel=1,
+                    records_sha256=spec["dataset"]["private_records"]["sha256"],
                 )
             except EvaluationError as error:
                 # The failed evaluation is already recorded as not_evaluated with its error.
-                # Keep the campaign running; an unevaluable task is not a model failure.
+                # The reference gate cannot silently degrade during scored runs.
                 evaluation_error = str(error)
+                if args.phase in {"main", "pilot", "exploratory"}:
+                    _print({"status": "blocked", "reason": "evaluation_error",
+                            "session_id": result["session_id"], "detail": evaluation_error})
+                    return 1
         attempts = database.slot_attempts(slot["id"])
         infrastructure = result.get("termination") in {"process_restart", "telemetry_persistence_failure"}
         if infrastructure and len(attempts) <= 1 and args.phase in {"main", "exploratory", "pilot"}:
@@ -477,7 +514,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
 def _cli(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.command in {"run", "resume"} and not args.data_dir and not os.environ.get("HOST_DATA_DIR"):
+    if args.command in {"run", "resume", "validate-evaluator", "freeze"} and not args.data_dir and not os.environ.get("HOST_DATA_DIR"):
         raise RuntimeError(
             "run and resume require HOST_DATA_DIR or --data-dir; use the same host directory "
             "mounted by the gateway, and export .env variables before starting the CLI"
@@ -491,7 +528,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         return _status(args, settings)
     if args.command == "stop":
         return _stop(args, settings)
-    if args.command in {"run", "resume"}:
+    if args.command in {"run", "resume", "validate-evaluator", "freeze"}:
         return _run_like(args, settings)
     if args.command == "publish":
         return _publish(args, settings)

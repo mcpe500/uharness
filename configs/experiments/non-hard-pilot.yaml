@@ -12,6 +12,8 @@ task_limit: 2
 replications: 1
 concurrency: 1
 mode: baseline
+web_search: disabled
+provider_timeout_seconds: 300
 provider: zai
 model: glm-5.3-flash
 provider_base_url: https://api.z.ai/api/v1

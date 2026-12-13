@@ -1,0 +1,317 @@
+"""Synthetic fixtures only. No containers, provider, evaluator, or benchmark data."""
+import asyncio
+import contextlib
+import io
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import yaml
+from fastapi import HTTPException, Request
+
+from uharness import cli, evaluation, protocol
+from uharness.config import Settings
+from uharness.gateway.app import Gateway
+from uharness.runner import RunnerEnvironment, SessionRunner, render_config, termination_reason
+from uharness.storage.artifacts import SessionArtifacts
+from uharness.storage.database import Database
+from uharness.storage.publication import Publisher
+from uharness.util import atomic_json, sha256_bytes, sha256_file
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.settings = Settings(data_dir=self.root, export_dir=self.root / "export", min_free_disk_gib=0)
+        self.db = Database(self.root / "uharness.sqlite", self.settings.source_id)
+        self.addCleanup(self.db.close)
+        self.artifacts = self.root / "artifacts"
+
+    def session(self, name):
+        self.db.create_experiment(name, "smoke", {"id": name}, [{"id": name}], 1, "rev", "checksum", 0, "v")
+        return self.db.start_session(self.db.next_slot(name)["id"], token_hash=sha256_bytes(b"synthetic"))["id"]
+
+
+class Launch(Fixture):
+    def setUp(self):
+        super().setUp()
+        reader = patch.object(protocol, "_read", return_value="synthetic-image")
+        reader.start()
+        self.addCleanup(reader.stop)
+        self.tasks = [{"id": k, "prompt": "synthetic"} for k in ("one", "two")]
+        self.records = self.root / "fixture"
+        self.records.write_text("synthetic")
+        self.config = cli._experiment_config(protocol.ROOT / "configs/experiments/non-hard-pilot.yaml")
+        self.manifest = {
+            "repository": self.config["dataset_repository"], "revision": self.config["dataset_revision"],
+            "split": "v0.1.4", "subset": "full", "source_parquet": {"sha256": "fixture"},
+            "private_records": {"sha256": sha256_file(self.records)}, "task_ids_sha256": "ids",
+        }
+
+    def proof(self, spec, outcomes):
+        record = {"binding": spec, "outcomes": outcomes}
+        key = protocol.digest(record)
+        atomic_json(self.root / "trusted/reference-gates" / f"{key}.json", record)
+        return key
+
+    def test_binding_and_approval(self):
+        for phase in ("pilot", "main", "exploratory"):
+            spec = protocol.binding(["one", "two"], self.manifest, phase)
+            key = self.proof(spec, {"one": "passed", "two": "failed"})
+            def check(binding, approval=None):
+                return protocol.check_evidence(self.root / "trusted", binding, key, approval)
+            with self.assertRaises(RuntimeError):
+                check(spec)
+            if phase == "exploratory":
+                self.assertEqual(check(spec, "approval-1"), ["two"])
+            else:
+                with self.assertRaises(RuntimeError):
+                    check(spec, "approval-1")
+            key = self.proof(spec, {"one": "passed"})
+            with self.assertRaises(RuntimeError):
+                check(spec)
+            key = self.proof(spec, {"one": "passed", "two": "passed"})
+            self.assertEqual(check(spec), [])
+            for field, changed in (("ids", ["two"]), ("evaluator", "other"), ("settings", {}), ("dataset", {})):
+                with self.assertRaises(RuntimeError):
+                    check({**spec, field: changed})
+
+    def test_offline_reference_driver_covers_every_selected_id(self):
+        self.records.write_text("".join(json.dumps({"task_id": t["id"], "code_prompt": "def synthetic():",
+                                                   "canonical_solution": "\n    return 1"}) + "\n" for t in self.tasks))
+        self.manifest["private_records"]["sha256"] = sha256_file(self.records)
+        spec = protocol.binding(["one", "two"], self.manifest, "pilot")
+        seen = []
+
+        def fake_docker(command, **kwargs):
+            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertIn(evaluation.EVALUATOR, command)
+            task = command[command.index("--selective_evaluate") + 1]
+            seen.append(task)
+            work = Path(command[command.index("--volume") + 1].split(":")[0])
+            atomic_json(work / "fixture_eval_results.json", {"eval": {task: [{"status": "pass"}]}})
+            atomic_json(work / "fixture_pass_at_k.json", {"gt_pass_rate": 1})
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with (patch.object(protocol, "resolved_image_digest", return_value=evaluation.EVALUATOR),
+              patch.object(evaluation.subprocess, "run", side_effect=fake_docker)):
+            proof = protocol.make_evidence(self.root, spec, self.records)
+        self.assertEqual(seen, ["one", "two"])
+        self.assertEqual(protocol.check_evidence(self.root, spec, proof["reference_sha256"], None), [])
+
+    def test_pilot_cannot_include_hard(self):
+        args = cli._parser().parse_args(["validate-evaluator", "--phase", "pilot", "--experiment",
+            self.config["experiment_id"], "--config", "fixture", "--subset", "full", "--limit", "2"])
+        with self.assertRaises(RuntimeError):
+            protocol.select_tasks(args, self.config, self.tasks, self.manifest, self.settings)
+        args.exclude_hard_task_ids = True
+        self.assertEqual(protocol.select_tasks(args, self.config, self.tasks, self.manifest, self.settings), self.tasks)
+        args.limit = 1
+        with self.assertRaises(RuntimeError):
+            protocol.select_tasks(args, self.config, self.tasks, self.manifest, self.settings)
+
+    def test_exploratory_exception_never_spends_an_attempt(self):
+        config = {"not_evaluated_ids": ["one"], "exception_approval": "fixture"}
+        with self.assertRaises(ValueError):
+            self.db.create_experiment("blocked", "pilot", config, self.tasks, 1, "r", "sha", 0, "v")
+        self.db.create_experiment("selected", "exploratory", config, self.tasks, 1, "r", "sha", 0, "v")
+        self.assertEqual(self.db.next_slot("selected")["task_id"], "two")
+        self.assertEqual(self.db.experiment_summary("selected")["not_evaluated"], 1)
+        self.assertFalse(self.db.query("SELECT * FROM sessions"))
+
+    def test_nonzero_attempt_retains_identity_and_exit_code(self):
+        catalog = self.root / "catalog"
+        catalog.write_text("{}")
+        plan = {"runtime": {"commit": "fixture", "agent": "agent-id", "gateway": "gateway-id"},
+                "codex_config": render_config(protocol.ROOT), "model_catalog_sha256": sha256_file(catalog)}
+        self.db.create_experiment("fixture", "smoke", plan, self.tasks, 1, "r", "sha", 0, "v")
+        env = RunnerEnvironment("placeholder", catalog, plan, agent_image="agent-id")
+        slot = self.db.next_slot("fixture")
+        runner = SessionRunner(self.settings, self.db, protocol.ROOT)
+        with (patch("uharness.runner.os.getuid", return_value=1111),
+              patch("uharness.runner.ResourceSampler") as sampler,
+              patch("uharness.runner.subprocess.Popen") as popen):
+            process = popen.return_value
+            process.stdin, process.stdout, process.stderr = io.BytesIO(), io.BytesIO(), io.BytesIO()
+            process.wait.return_value = 1
+            sampler.return_value.stop.return_value = {}
+            result = runner.run_session("fixture", slot, {"id": slot["task_id"], "prompt": "synthetic"}, environment=env)
+            self.assertIn('web_search="disabled"', popen.call_args.args[0])
+            self.assertIn("agent-id", popen.call_args.args[0])
+        sid = result["session_id"]
+        revision = self.artifacts / "experiments/fixture/sessions" / sid / "0"
+        for item in (json.loads((revision / "metadata.json").read_bytes()), json.loads((revision / "summary.json").read_bytes()),
+                     json.loads(self.db.session(sid)["metadata_json"])):
+            self.assertEqual(item["codex_return_code"], 1)
+            self.assertEqual(item["runtime"], plan["runtime"])
+            self.assertEqual(item["configuration_hash"], protocol.digest(plan))
+        self.assertEqual(result["termination"], "codex_exit_nonzero")
+
+    def test_reference_failure_stops_before_next_slot_and_blocks_resume(self):
+        self.config.update(phase="main", experiment_id="fixture")
+        del self.config["task_limit"], self.config["exclude_hard_task_ids"]
+        config = self.root / "config.yaml"
+        config.write_text(yaml.safe_dump(self.config))
+        spec = protocol.binding(["one", "two"], self.manifest, "main")
+        key = self.proof(spec, {"one": "passed", "two": "passed"})
+        gate = self.root / "gate"
+        atomic_json(gate, {"schema_version": "uharness.provider-gate.v1", "model": self.settings.model,
+                           "endpoint": self.settings.provider_base_url, "checks": {
+                               k: {"status": "passed"} for k in ("endpoint_and_model", "streaming",
+                                                                "nonstream_usage", "stream_usage")}})
+        args = cli._parser().parse_args([
+            "run", "--experiment", "fixture", "--phase", "main", "--subset", "full", "--config", str(config),
+            "--model-catalog", str(config), "--provider-key-file", "unused", "--provider-gate", str(gate),
+            "--reference-sha256", key, "--frozen-sha256", "unused", "--confirm-provider-policy",
+            "--yes-i-approve-provider-usage"])
+        runtime = {"agent": "test", "commit": "c", "gateway": "g", "evaluator": "e",
+                   "evaluator_image_id": "synthetic-image"}
+        def simulate(experiment, slot, task, **kwargs):
+            sid = self.db.start_session(slot["id"])["id"]
+            self.db.finish_session(sid, "completed", "codex_exit")
+            artifacts = SessionArtifacts(self.artifacts, experiment, sid)
+            artifacts.write_bytes("solution.py", b"synthetic")
+            artifacts.finalize()
+            return {"session_id": sid, "solution_sha256": sha256_bytes(b"synthetic")}
+
+        def reject(work, *rest):
+            atomic_json(work / "synthetic_eval_results.json", {"eval": {}})
+            atomic_json(work / "synthetic_pass_at_k.json", {"gt_pass_rate": 0})
+            return [], subprocess.CompletedProcess([], 0, b"", b"")
+
+        with (patch.object(cli, "_experiment_rows", return_value=(
+                  self.tasks, {t["id"]: self.records for t in self.tasks}, self.manifest)),
+              patch.object(cli, "_database", return_value=self.db),
+              patch.object(cli, "read_secret_file", return_value="synthetic"),
+              patch.object(protocol, "runtime_identity", return_value=runtime),
+              patch.object(protocol, "agent_compatibility", return_value={"codex": "synthetic"}),
+              patch.object(evaluation, "resolved_image_digest", return_value=evaluation.EVALUATOR),
+              patch.object(evaluation, "_execute", side_effect=reject),
+              patch.object(cli.SessionRunner, "run_session", side_effect=simulate) as agent,
+              contextlib.redirect_stdout(io.StringIO()) as log):
+            def freeze():
+                return protocol.digest(protocol.frozen_plan(args, self.settings, self.config, spec, self.tasks))
+            args.frozen_sha256 = freeze()
+            self.assertEqual(cli._run_like(args, self.settings), 1)
+            self.assertEqual(json.loads(log.getvalue())["reason"], "evaluation_error")
+            self.assertEqual(self.db.experiment_summary("fixture")["not_evaluated"], 1)
+            args.command = "resume"
+            with self.assertRaisesRegex(RuntimeError, "previous evaluation failure"):
+                cli._run_like(args, self.settings)
+            for component in ("agent", "commit", "gateway", "evaluator"):
+                original = runtime[component]
+                runtime[component] = "changed"
+                args.frozen_sha256 = freeze()
+                with self.assertRaisesRegex(RuntimeError, "resume rejected"):
+                    cli._run_like(args, self.settings)
+                runtime[component] = original
+            self.assertEqual(agent.call_count, 1)
+
+
+class Stream(httpx.AsyncByteStream):
+    def __init__(self, payload, exception):
+        self.payload, self.exception = payload, exception
+
+    async def __aiter__(self):
+        yield self.payload[:10]
+        yield self.payload[10:]
+        if self.exception:
+            raise self.exception
+
+
+class Transport(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.sid = self.session("transport")
+        SessionArtifacts(self.artifacts, "transport", self.sid)
+        self.sent = []
+
+    async def send(self, body, event=None, exception=None):
+        def upstream(request):
+            self.sent.append(request.content)
+            if event is None:
+                return httpx.Response(200, json={"status": "completed", "usage": {"input_tokens": 2, "output_tokens": 3}})
+            data = b"data: " + json.dumps(event).encode() + b"\n\n"
+            return httpx.Response(200, stream=Stream(data, exception))
+        gateway = Gateway(self.settings, self.db, self.artifacts, "fixture-provider", httpx.MockTransport(upstream))
+        async def receive():
+            return {"type": "http.request", "body": body}
+        request = Request({"type": "http", "headers": [(b"authorization", b"Bearer synthetic"),
+                          (b"x-uharness-session-id", self.sid.encode())]}, receive)
+        result = await gateway.responses(request)
+        if event is not None:
+            return b"".join([chunk async for chunk in result.body_iterator])
+        return result.body
+
+    def test_passthrough_and_search_rejection(self):
+        payload = {"model": self.settings.model, "input": "literal web_search", "tools": [{"type": "function", "name": "read"}]}
+        body = json.dumps(payload, indent=2).encode()
+        asyncio.run(self.send(body))
+        for key, value in (("tools", [{"type": "web_search"}]), ("tools", [{"type": "web_search_preview_2025_03_11"}]),
+                           ("tool_choice", {"type": "web_search"}), ("tools", [{"function": {"name": "web_search"}}])):
+            for stream in (True, False):
+                with self.assertRaises(HTTPException) as error:
+                    asyncio.run(self.send(json.dumps({**payload, key: value, "stream": stream}).encode()))
+                self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(self.sent, [body])
+
+    def test_terminal_events_and_disconnect(self):
+        body = json.dumps({"model": self.settings.model, "stream": True}).encode()
+        usage = {"input_tokens": 11, "output_tokens": 7}
+        for status, fields in (("failed", {"usage": usage}), ("failed", {}),
+                               ("incomplete", {"usage": usage, "incomplete_details": {"reason": "max_output_tokens"}}),
+                               ("completed", {"usage": usage}), ("created", {})):
+            event = {"type": "response." + status, "response": {"status": status, **fields}}
+            self.assertEqual(asyncio.run(self.send(body, event)), b"data: " + json.dumps(event).encode() + b"\n\n")
+        with self.assertRaises(httpx.ReadError):
+            asyncio.run(self.send(body, {"type": "response.created"}, httpx.ReadError("fixture")))
+        rows = self.db.query("SELECT * FROM model_calls ORDER BY rowid")
+        self.assertEqual([r["status"] for r in rows], ["response_failed", "response_failed", "response_incomplete",
+                                                          "completed", "stream_interrupted", "stream_interrupted"])
+        self.assertEqual(rows[0]["output_tokens"], 7)
+        self.assertIsNone(rows[1]["output_tokens"])
+        self.assertEqual(rows[1]["usage_status"], "missing")
+        self.assertEqual(termination_reason(1, False, False, rows[2]), "output_budget_exhausted")
+        self.assertEqual(rows[-2]["error_type"], "MissingTerminalEvent")
+        self.assertEqual(rows[-1]["error_type"], "ReadError")
+        self.assertEqual(rows[-1]["http_status"], 200)
+        self.assertEqual(termination_reason(1, False, False, rows[-1]), "stream_interrupted")
+        self.assertEqual(termination_reason(1, False, True, {}), "codex_exit_nonzero")
+        self.assertEqual(termination_reason(-9, True, False, {}), "session_timeout")
+        self.assertEqual(self.db.usage_summary(), {"calls": 6, "missing": 3, "known_subtotal": 54, "total": None})
+
+
+class Export(Fixture):
+    def test_isolation_revisions_and_history(self):
+        sid = self.session("legacy")
+        self.db.finish_session(sid, "failed", "codex_exit_nonzero")
+        publisher = Publisher(self.db, self.artifacts, self.settings.export_dir, 0)
+        previous = publisher.publish(allow_missing_session_manifests=True).manifest
+        sid = self.session("selected")
+        for revision in (0, 1):
+            bundle = SessionArtifacts(self.artifacts, "selected", sid, revision)
+            bundle.write_text("fixture.txt", str(revision))
+            bundle.finalize()
+        request = self.db.create_request(sid, "synthetic")
+        self.db.start_model_call(request["id"], "synthetic", "synthetic", True, "synthetic")
+        self.db.finish_session(sid, "completed", "codex_exit")
+        self.db.record_evaluation(sid, 1, "rev", "sha", "fail", {}, None)
+        manifest = publisher.publish(experiment_id="selected").manifest
+        self.assertEqual(manifest["parent_export_id"], previous["export_id"])
+        self.assertEqual(manifest["completeness"], "final")
+        self.assertEqual(manifest["usage"]["missing"], 1)
+        self.assertEqual(manifest["assessment"]["selected"]["fail"], 1)
+        self.assertEqual([r["revision"] for r in manifest["session_revisions"]], [0, 1])
+        path = publisher.blobs.path(manifest["database"]["sha256"])
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT id FROM experiments").fetchall(), [("selected",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertIsNotNone(self.db.experiment("legacy"))
+        self.assertFalse(publisher.publish(experiment_id="selected").created)

@@ -1,8 +1,29 @@
 # U-Harness Implementation Status
 
-Last updated: 2026-12-11
+Last updated: 2026-12-13
 Repository: `u-harness`
 Milestone: `v0.1.0` — Baseline and Research Observability
+
+## Current status
+
+Baseline implementation only. `validate-evaluator`, `freeze`, run/resume checks,
+search restrictions, agent dependency probing, terminal-event accounting and
+experiment-scoped publication are implemented in source. Runtime acceptance of
+these changes is pending on the designated host. See `docs/OFFLINE_CHECKS.md`.
+No formal configuration or exclusion list has been selected. Treatment modes
+remain reserved and rejected; a baseline run cannot demonstrate treatment effects.
+
+The development host is coding-only. No synthetic test execution, image inspection,
+build, live provider call, deployment, or campaign for these changes occurred here.
+Do not infer permission to run from this document. Historical snapshots are not
+retroactively certified by the new controls.
+
+---
+
+## Historical implementation notes (2026-12-11)
+
+The remaining sections describe the original development snapshot, not current
+test coverage, launch instructions, or deployment readiness.
 
 ## Completed functionality
 

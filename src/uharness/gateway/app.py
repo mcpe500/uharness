@@ -44,6 +44,13 @@ def _response_headers(response: httpx.Response) -> dict[str, str]:
     }
 
 
+def _close_journals(artifacts: SessionArtifacts) -> None:
+    """Release the per-request journal handles; every appended line is already fsynced."""
+    for handle in artifacts._channels.values():
+        handle.close()
+    artifacts._channels.clear()
+
+
 def _action_outcome(output: Any) -> tuple[bool | None, int | None, str | None]:
     """Read only explicit tool outcomes; text alone never implies success or failure."""
     if isinstance(output, str):
@@ -252,6 +259,7 @@ class Gateway:
                 request_id, responses_url(self.settings.provider_base_url), self.settings.model, streaming, upstream_request_ref
             )
         except Exception as error:
+            _close_journals(artifacts)
             self.telemetry_failed(session["id"], error)
             raise HTTPException(status_code=503, detail="telemetry persistence failed; provider call blocked") from error
 
@@ -273,15 +281,18 @@ class Gateway:
         try:
             upstream = await client.send(upstream_request, stream=streaming)
         except Exception as error:
-            artifacts.append(
-                "errors",
-                {"event_id": new_id("event"), "timestamp": utc_now(), "type": "transport.error",
-                 "session_id": session["id"], "request_id": request_id, "error": type(error).__name__},
-            )
-            self._finalize_response(
-                session["id"], request_id, call_id, None, "transport_error", None, started, None, type(error).__name__
-            )
-            await client.aclose()
+            try:
+                artifacts.append(
+                    "errors",
+                    {"event_id": new_id("event"), "timestamp": utc_now(), "type": "transport.error",
+                     "session_id": session["id"], "request_id": request_id, "error": type(error).__name__},
+                )
+                self._finalize_response(
+                    session["id"], request_id, call_id, None, "transport_error", None, started, None, type(error).__name__
+                )
+            finally:
+                _close_journals(artifacts)
+                await client.aclose()
             raise HTTPException(status_code=502, detail="provider transport failed; invocation outcome unknown") from error
 
         if not streaming:
@@ -317,25 +328,27 @@ class Gateway:
                 self.telemetry_failed(session["id"], error)
                 raise HTTPException(status_code=503, detail="response telemetry persistence failed") from error
             finally:
+                _close_journals(artifacts)
                 await upstream.aclose()
                 await client.aclose()
 
         if not upstream.is_success:
-            content = await upstream.aread()
-            response_payload = None
             try:
-                candidate = upstream.json()
-                response_payload = candidate if isinstance(candidate, dict) else None
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-            response_ref = f"requests/{request_id}/upstream-response.json"
-            try:
+                content = await upstream.aread()
+                response_payload = None
+                try:
+                    candidate = upstream.json()
+                    response_payload = candidate if isinstance(candidate, dict) else None
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+                response_ref = f"requests/{request_id}/upstream-response.json"
                 artifacts.write_json(response_ref, {"status_code": upstream.status_code, "body": self.redactor.value(response_payload)})
                 self._finalize_response(
                     session["id"], request_id, call_id, response_payload, "provider_error",
                     upstream.status_code, started, response_ref,
                 )
             finally:
+                _close_journals(artifacts)
                 await upstream.aclose()
                 await client.aclose()
             return Response(content=content, status_code=upstream.status_code, headers=_response_headers(upstream))
@@ -451,9 +464,7 @@ class Gateway:
                     self.telemetry_failed(session["id"], persistence_error)
                 raise
             finally:
-                for handle in artifacts._channels.values():
-                    handle.close()
-                artifacts._channels.clear()
+                _close_journals(artifacts)
                 await upstream.aclose()
                 await client.aclose()
 

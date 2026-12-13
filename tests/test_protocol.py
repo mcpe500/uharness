@@ -214,6 +214,23 @@ class Launch(Fixture):
                 runtime[component] = original
             self.assertEqual(agent.call_count, 1)
 
+    def test_incompatible_agent_image_error_message(self):
+        expected = "# Python 3.10.16 x86_64\nnumpy==1.24.3"
+        missing_packaging = subprocess.CalledProcessError(
+            1, ["docker"], stderr="Traceback (most recent call last):\nModuleNotFoundError: No module named 'packaging'\n"
+        )
+        with patch.object(protocol, "_read", side_effect=[expected, missing_packaging]):
+            with self.assertRaises(RuntimeError) as error:
+                protocol.agent_compatibility("uharness-agent:0.1.0")
+        message = str(error.exception)
+        self.assertIn("uharness-agent:0.1.0", message)
+        self.assertIn("ModuleNotFoundError: No module named 'packaging'", message)
+        self.assertIn("Dockerfile.agent", message)
+        self.assertIsNone(error.exception.__cause__)
+        with patch.object(protocol, "_read", side_effect=[expected, "# Python 3.12.3 x86_64\nnumpy==1.24.3"]):
+            with self.assertRaisesRegex(RuntimeError, "uharness-agent:0\\.1\\.0.*Dockerfile\\.agent"):
+                protocol.agent_compatibility("uharness-agent:0.1.0")
+
 
 class Stream(httpx.AsyncByteStream):
     def __init__(self, payload, exception):
@@ -309,7 +326,7 @@ class Export(Fixture):
         self.assertEqual(manifest["usage"]["missing"], 1)
         self.assertEqual(manifest["assessment"]["selected"]["fail"], 1)
         self.assertEqual([r["revision"] for r in manifest["session_revisions"]], [0, 1])
-        path = publisher.blobs.path(manifest["database"]["sha256"])
+        path = publisher.blobs.path_for(manifest["database"]["sha256"])
         with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
             self.assertEqual(db.execute("SELECT id FROM experiments").fetchall(), [("selected",)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

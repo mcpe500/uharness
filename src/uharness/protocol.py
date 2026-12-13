@@ -116,6 +116,11 @@ def _read(*command: str) -> str:
     return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True).stdout.strip()
 
 
+def _stderr_summary(error: subprocess.CalledProcessError) -> str:
+    lines = [line.strip() for line in (error.stderr or "").splitlines() if line.strip()]
+    return lines[-1] if lines else f"exit status {error.returncode}"
+
+
 def agent_compatibility(image_id: str) -> dict[str, str]:
     """Compare installed metadata independently of the image's self-reported lock."""
     common = ("docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
@@ -125,12 +130,38 @@ def agent_compatibility(image_id: str) -> dict[str, str]:
     def inspect(image: str) -> str:
         return _read(*common, "--entrypoint", "python3", image, "-B", "-c", probe)
 
-    expected = inspect(EVALUATOR)
-    if not expected.startswith("# Python ") or inspect(image_id) != expected:
-        raise RuntimeError("agent Python or dependency versions differ from pinned evaluator")
-    codex = _read(*common, "--entrypoint", "codex", image_id, "--version")
+    try:
+        expected = inspect(EVALUATOR)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"failed to inspect pinned evaluator image {EVALUATOR!r}: {_stderr_summary(error)}"
+        ) from None
+    if not expected.startswith("# Python "):
+        raise RuntimeError(f"unexpected probe output from pinned evaluator image {EVALUATOR!r}")
+    try:
+        actual = inspect(image_id)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"incompatible agent image {image_id!r}: dependency probe failed ({_stderr_summary(error)}); "
+            "rebuild the agent image from the current benchmarks/bigcodebench/Dockerfile.agent"
+        ) from None
+    if actual != expected:
+        raise RuntimeError(
+            f"incompatible agent image {image_id!r}: Python or dependency versions differ from pinned evaluator; "
+            "rebuild the agent image from the current benchmarks/bigcodebench/Dockerfile.agent"
+        )
+    try:
+        codex = _read(*common, "--entrypoint", "codex", image_id, "--version")
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            f"incompatible agent image {image_id!r}: Codex version check failed ({_stderr_summary(error)}); "
+            "rebuild the agent image from the current benchmarks/bigcodebench/Dockerfile.agent"
+        ) from None
     if not codex.endswith(" 0.175.0"):
-        raise RuntimeError("unexpected Codex version")
+        raise RuntimeError(
+            f"incompatible agent image {image_id!r}: unexpected Codex version {codex!r}; "
+            "rebuild the agent image from the current benchmarks/bigcodebench/Dockerfile.agent"
+        )
     return {"codex": codex, "python": expected.splitlines()[0], "lock_sha256": sha256_bytes((expected + "\n").encode())}
 
 

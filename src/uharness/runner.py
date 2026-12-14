@@ -14,7 +14,6 @@ from typing import Any
 
 from .config import Settings
 from .security import Redactor
-from .protocol import AGENT_IMAGE
 from .storage.artifacts import SessionArtifacts
 from .storage.database import Database
 from .util import new_id, sha256_bytes, utc_now
@@ -22,6 +21,7 @@ from .resources import ResourceSampler
 
 
 CODEX_SANDBOX_MODE = "danger-full-access"
+AGENT_IMAGE = "uharness-agent:0.1.0-py310.16-16993a3"
 
 
 def render_config(root: Path) -> str:

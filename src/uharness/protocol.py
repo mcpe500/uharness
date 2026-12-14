@@ -12,12 +12,11 @@ from typing import Any
 
 from .config import Settings
 from .evaluation import EVALUATOR, EVALUATOR_SETTINGS, resolved_image_digest, validate_references
-from .runner import CODEX_SANDBOX_MODE, RunnerEnvironment, render_config
+from .runner import AGENT_IMAGE, CODEX_SANDBOX_MODE, RunnerEnvironment, render_config
 from .util import atomic_json, canonical_bytes, require_safe_component, sha256_bytes, sha256_file, utc_now
 
 ROOT = Path(__file__).resolve().parents[2]
 NETWORK = "uharness-agent-internal"
-AGENT_IMAGE = "uharness-agent:0.1.0-py310.16-16993a3"
 
 
 def digest(value: Any) -> str:

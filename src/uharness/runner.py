@@ -14,6 +14,7 @@ from typing import Any
 
 from .config import Settings
 from .security import Redactor
+from .protocol import AGENT_IMAGE
 from .storage.artifacts import SessionArtifacts
 from .storage.database import Database
 from .util import new_id, sha256_bytes, utc_now
@@ -50,7 +51,7 @@ class RunnerEnvironment:
     plan: dict[str, Any]
     reasoning_effort: str = "max"
     docker_network: str = "uharness-agent-internal"
-    agent_image: str = "uharness-agent:0.1.0"
+    agent_image: str = AGENT_IMAGE
     gateway_url: str = "http://gateway:8080/v1"
     session_timeout_seconds: int = 3600
 

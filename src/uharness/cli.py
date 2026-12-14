@@ -92,7 +92,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--confirm-provider-policy", action="store_true")
     run.add_argument("--approve-exploratory-exception", metavar="APPROVAL_ID")
     run.add_argument("--model-catalog", type=Path, required=True)
-    run.add_argument("--agent-image", default="uharness-agent:0.1.0")
+    run.add_argument("--agent-image", default=protocol.AGENT_IMAGE)
     run.add_argument("--evaluator-image", default=protocol.EVALUATOR)
     commands.add_parser("freeze", parents=[run], help="Compute a launch fingerprint without starting an agent")
     run.add_argument("--frozen-sha256", required=True)

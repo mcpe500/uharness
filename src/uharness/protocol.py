@@ -17,6 +17,7 @@ from .util import atomic_json, canonical_bytes, require_safe_component, sha256_b
 
 ROOT = Path(__file__).resolve().parents[2]
 NETWORK = "uharness-agent-internal"
+AGENT_IMAGE = "uharness-agent:0.1.0-py310.16-16993a3"
 
 
 def digest(value: Any) -> str:

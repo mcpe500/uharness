@@ -105,6 +105,38 @@ class Launch(Fixture):
             proof = protocol.make_evidence(self.root, spec, self.records)
         self.assertEqual(seen, ["one", "two"])
         self.assertEqual(protocol.check_evidence(self.root, spec, proof["reference_sha256"], None), [])
+        summaries = sorted((self.root / "reference-work/logs").glob("*/*/summary.json"))
+        self.assertEqual([json.loads(p.read_bytes())["outcome"] for p in summaries], ["passed", "passed"])
+
+    def test_reference_crash_is_logged_and_validation_continues(self):
+        self.records.write_text("".join(json.dumps({"task_id": t["id"], "code_prompt": "def synthetic():",
+                                                   "canonical_solution": "\n    return 1"}) + "\n" for t in self.tasks))
+        self.manifest["private_records"]["sha256"] = sha256_file(self.records)
+        spec = protocol.binding(["one", "two"], self.manifest, "pilot")
+
+        def fake_docker(command, **kwargs):
+            task = command[command.index("--selective_evaluate") + 1]
+            if task == "one":
+                return subprocess.CompletedProcess(command, 137, b"", b"synthetic memory failure")
+            work = Path(command[command.index("--volume") + 1].split(":")[0])
+            atomic_json(work / "fixture_eval_results.json", {"eval": {task: [{"status": "pass"}]}})
+            atomic_json(work / "fixture_pass_at_k.json", {"gt_pass_rate": 1})
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with (patch.object(protocol, "resolved_image_digest", return_value=evaluation.EVALUATOR),
+              patch.object(evaluation.subprocess, "run", side_effect=fake_docker)):
+            proof = protocol.make_evidence(self.root, spec, self.records)
+        self.assertEqual(proof["failed"], ["one"])
+        log = next((self.root / "reference-work/logs").glob("*/one"))
+        self.assertEqual((log / "evaluator-stderr.log").read_bytes(), b"synthetic memory failure")
+        self.assertEqual(json.loads((log / "summary.json").read_bytes())["returncode"], 137)
+        with self.assertRaises(RuntimeError):
+            protocol.check_evidence(self.root, spec, proof["reference_sha256"], None)
+
+    def test_hard_baseline_config_runs_three_replications(self):
+        config = cli._experiment_config(protocol.ROOT / "configs/experiments/bcb-hard-baseline-r3.yaml")
+        self.assertEqual((config["phase"], config["subset"], config["replications"]), ("main", "hard", 3))
+        self.assertEqual(config["evaluator"], evaluation.EVALUATOR_SETTINGS)
 
     def test_pilot_cannot_include_hard(self):
         args = cli._parser().parse_args(["validate-evaluator", "--phase", "pilot", "--experiment",

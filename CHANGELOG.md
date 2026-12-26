@@ -11,6 +11,10 @@ All notable changes to this project are documented in this file. The format foll
 - Add `configs/experiments/pilot-v002.yaml`, a five-task non-Hard pilot with its own experiment ID.
 - Count repair rounds from the plain-text shell and `apply_patch` results of Codex CLI 0.175.0. Counts recorded by earlier gateway builds may be too low.
 - Clear the stop request once it has stopped a run, so the next `resume` continues.
+- Raise the evaluator address-space and data limits from 5120 MB to 30720 MB, the BigCodeBench 0.2.5 defaults. The container memory cap stays at 3 GB. Runs recorded before this change used 5120 MB; their reference evidence no longer matches and must be regenerated.
+- Reference validation now evaluates every selected ID even when one crashes, records a crash as `failed`, and keeps each evaluator's stdout, stderr, result files and a summary under `trusted/reference-work/logs/`.
+- Add `configs/experiments/bcb-hard-baseline-r3.yaml`: the full 148-task Hard baseline in the `main` phase with three replications (444 sessions).
+- Replace the Apache-2.0 declaration with the U-Harness Thesis Research License. AI training, AI input and text and data mining are prohibited.
 
 ## [0.1.0] — 2026-12-11
 

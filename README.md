@@ -42,3 +42,9 @@ See `IMPLEMENTATION_STATUS.md` for completed functionality, pending functionalit
 - `REQUIREMENTS.md`
 - `ARCHITECTURE.md`
 - `DATA_CONTRACT.md`
+
+## License
+
+Proprietary thesis research license. See [LICENSE](LICENSE). Use for AI or machine
+learning training, as input to AI systems, and text and data mining are prohibited
+without written permission.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,16 @@ HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host",
 }
+
+# Shell results arrive as function calls; the freeform apply_patch tool is a custom tool call.
+TOOL_OUTPUT_TYPES = {"function_call_output", "custom_tool_call_output"}
+# Plain-text formats written by the pinned Codex CLI 0.175.0. Recheck them when the pin changes.
+CODEX_HEADER = re.compile(r"(?:Chunk ID|Wall time|Exit code): ")
+CODEX_EXIT_CODE = re.compile(r"(?:Exit code:|Process exited with code) (-?\d+)")
+CODEX_FAILURE_PREFIXES = (
+    "apply_patch verification failed: ", "failed to parse apply_patch: ",
+    "exec_command failed: ", "execution error: ",
+)
 
 
 def _search_tool(value: Any) -> bool:
@@ -51,13 +62,28 @@ def _close_journals(artifacts: SessionArtifacts) -> None:
     artifacts._channels.clear()
 
 
+def _codex_text_outcome(text: str) -> tuple[bool | None, int | None, str | None]:
+    """Read the header Codex writes above "Output:", never the command output below it."""
+    if text.startswith(CODEX_FAILURE_PREFIXES):
+        return True, None, "failed"
+    if CODEX_HEADER.match(text):
+        for line in text.splitlines():
+            if line == "Output:":
+                break
+            match = CODEX_EXIT_CODE.fullmatch(line)
+            if match:
+                exit_code = int(match.group(1))
+                return exit_code != 0, exit_code, None
+    return None, None, None
+
+
 def _action_outcome(output: Any) -> tuple[bool | None, int | None, str | None]:
-    """Read only explicit tool outcomes; text alone never implies success or failure."""
+    """Read only explicit tool outcomes; other text never implies success or failure."""
     if isinstance(output, str):
         try:
             output = json.loads(output)
         except json.JSONDecodeError:
-            return None, None, None
+            return _codex_text_outcome(output)
     if not isinstance(output, dict):
         return None, None, None
     candidates = [output]
@@ -482,7 +508,7 @@ class Gateway:
         if not isinstance(inputs, list):
             return
         for item in inputs:
-            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            if not isinstance(item, dict) or item.get("type") not in TOOL_OUTPUT_TYPES:
                 continue
             provider_call_id = item.get("call_id")
             if not isinstance(provider_call_id, str) or not provider_call_id:
@@ -501,7 +527,7 @@ class Gateway:
                 continue
             self.database.record_action(
                 session_id, request_id, action_id, failed,
-                tool_name=str(item.get("name", "function_call_output")),
+                tool_name=str(item.get("name") or item["type"]),
                 output_ref=action_ref, exit_code=exit_code, status=status,
             )
             artifacts.append("request-actions", {

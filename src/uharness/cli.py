@@ -425,6 +425,8 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     database.finalize_no_solution_slots(args.experiment)
     while True:
         if _stop_requested(settings, args.experiment):
+            # Each request stops one invocation; a leftover marker would block every resume.
+            _stop_path(settings, args.experiment).unlink()
             _print({"status": "stopped", "experiment_id": args.experiment, "completed_sessions": len(results),
                     "experiment": database.experiment_summary(args.experiment)})
             return 0

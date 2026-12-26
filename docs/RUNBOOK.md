@@ -154,6 +154,10 @@ retain its `frozen_sha256` independently before launch. Only with authorization:
   --provider-key-file "${ZAI_API_KEY_FILE:?}" --yes-i-approve-provider-usage
 ```
 
+For the five-task pilot, use `--experiment bcb-nonhard-pilot-v002`,
+`--config configs/experiments/pilot-v002.yaml` and `--limit 5` in every command,
+including `validate-evaluator`. Rebuild the gateway first.
+
 Expected stop-and-fix points:
 
 - Missing `--yes-i-approve-provider-usage` blocks provider calls.
@@ -166,6 +170,9 @@ Expected stop-and-fix points:
   sessions without a solution, or immediately when telemetry persistence fails.
 - A task whose reference answer fails evaluator validation is reported as
   `not_evaluated` with its error. It is neither a pass nor a fail.
+- `stop` takes effect before the next session and applies to one invocation. Use
+  `resume` to continue afterwards. A request left from an idle period stops the next
+  `run` or `resume` once.
 - Use `resume` with the same arguments. Configuration drift, legacy plans
   without provenance, and unresolved scored evaluation errors block continuation.
   Preserve prior experiments; never rewrite historical attempts.

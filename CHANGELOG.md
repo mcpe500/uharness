@@ -8,6 +8,9 @@ All notable changes to this project are documented in this file. The format foll
 - Record attempt provenance, terminal response failures, HTTP and stream errors, and incomplete usage independently.
 - Disable web search and derive agent Python package pins from the pinned evaluator's installed metadata.
 - Add scoped exports with all session revisions, independent assessment and usage summaries, and synthetic offline fixtures.
+- Add `configs/experiments/pilot-v002.yaml`, a five-task non-Hard pilot with its own experiment ID.
+- Count repair rounds from the plain-text shell and `apply_patch` results of Codex CLI 0.175.0. Counts recorded by earlier gateway builds may be too low.
+- Clear the stop request once it has stopped a run, so the next `resume` continues.
 
 ## [0.1.0] — 2026-12-11
 

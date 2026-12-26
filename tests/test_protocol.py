@@ -203,6 +203,11 @@ class Launch(Fixture):
             self.assertEqual(json.loads(log.getvalue())["reason"], "evaluation_error")
             self.assertEqual(self.db.experiment_summary("fixture")["not_evaluated"], 1)
             args.command = "resume"
+            with patch.object(Database, "has_evaluation_error", return_value=False):
+                cli._stop(args, self.settings)
+                self.assertEqual(cli._run_like(args, self.settings), 0)
+                self.assertFalse(cli._stop_requested(self.settings, "fixture"))
+                self.assertEqual(agent.call_count, 1)
             with self.assertRaisesRegex(RuntimeError, "previous evaluation failure"):
                 cli._run_like(args, self.settings)
             for component in ("agent", "commit", "gateway", "evaluator"):
@@ -278,6 +283,26 @@ class Transport(Fixture):
                     asyncio.run(self.send(json.dumps({**payload, key: value, "stream": stream}).encode()))
                 self.assertEqual(error.exception.status_code, 409)
         self.assertEqual(self.sent, [body])
+
+    def test_repair_rounds_from_codex_text_results(self):
+        def result(call_id, output, kind="function_call_output"):
+            return {"type": kind, "call_id": call_id, "output": output}
+
+        header = "Chunk ID: abc123\nWall time: 0.1000 seconds\n"
+        passed = result("ok", header + "Process exited with code 0\nOutput:\nProcess exited with code 1")
+        failed = result("bad", header + "Process exited with code 1\nOriginal token count: 3\nOutput:\nboom")
+        running = result("live", header + "Process running with session ID 7\nOutput:\nExit code: 1")
+        prose = result("prose", "Exit code 1 was mentioned in prose")
+        patched = result("patch-ok", "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess.", "custom_tool_call_output")
+        rejected = result("patch-bad", "apply_patch verification failed: missing context", "custom_tool_call_output")
+        history = []
+        for new, rounds in (([passed, running, prose, patched], 0), ([failed], 1), ([], 1), ([rejected], 2)):
+            history += new
+            asyncio.run(self.send(json.dumps({"model": self.settings.model, "input": history}).encode()))
+            self.assertEqual(self.db.repair_rounds(self.sid), rounds)
+        rows = self.db.query("SELECT id,failed,exit_code FROM tool_actions")
+        self.assertEqual({r["id"].split(":", 1)[1]: (r["failed"], r["exit_code"]) for r in rows},
+                         {"ok": (0, 0), "bad": (1, 1), "patch-ok": (0, 0), "patch-bad": (1, None)})
 
     def test_terminal_events_and_disconnect(self):
         body = json.dumps({"model": self.settings.model, "stream": True}).encode()

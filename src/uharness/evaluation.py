@@ -18,7 +18,7 @@ EVALUATOR = "bigcodebench/bigcodebench-evaluate@sha256:a3cd34ec3840a49d6b7afb240
 EVALUATOR_SETTINGS = {
     "package_version": "0.2.5", "source_revision": "09dd993f46c3fbf3a799465bb96d524edcb0b199",
     "execution": "local", "calibrated": True, "pass_k": "1", "parallel": 1,
-    "min_time_limit": 1, "max_as_limit_mb": 5120, "max_data_limit_mb": 5120, "max_stack_limit_mb": 10,
+    "min_time_limit": 1, "max_as_limit_mb": 30720, "max_data_limit_mb": 30720, "max_stack_limit_mb": 10,
 }
 
 
@@ -82,9 +82,29 @@ def _result(raw: dict[str, Any], rates: dict[str, Any], task_id: str) -> dict[st
     return results[0]
 
 
+def _keep_reference_log(logs: Path, task_id: str, command: list[str],
+                        process: subprocess.CompletedProcess[bytes], work: Path,
+                        outcome: str, reason: str | None) -> None:
+    """Keep evaluator output for every reference in the trusted area, never in exports."""
+    target = logs / task_id.replace("/", "_")
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "evaluator-stdout.log").write_bytes(process.stdout or b"")
+    (target / "evaluator-stderr.log").write_bytes(process.stderr or b"")
+    for produced in [*work.glob("*_eval_results.json"), *work.glob("*_pass_at_k.json")]:
+        shutil.copyfile(produced, target / produced.name)
+    summary = {"task_id": task_id, "outcome": outcome, "reason": reason,
+               "returncode": process.returncode, "command": command, "recorded_at": utc_now()}
+    (target / "summary.json").write_bytes(canonical_bytes(summary) + b"\n")
+
+
 def validate_references(root: Path, records: Path, ids: list[str], subset: str) -> dict[str, str]:
-    """Use the same invocation and limits as scoring. Keep reference code out of exports."""
+    """Use the same invocation and limits as scoring. Keep reference code out of exports.
+
+    A failing reference never stops the pass: every selected ID is evaluated and its
+    evaluator output is kept under ``root/logs`` so the cause can be read afterwards.
+    """
     root.mkdir(parents=True, exist_ok=True)
+    logs = root / "logs" / utc_now().replace(":", "-")
     tasks = {t["task_id"]: t for t in map(json.loads, records.read_bytes().splitlines())}
     outcomes = {}
     for task_id in ids:
@@ -93,16 +113,27 @@ def validate_references(root: Path, records: Path, ids: list[str], subset: str) 
         with tempfile.TemporaryDirectory(dir=root) as directory:
             work = Path(directory)
             work.chmod(0o770)
-            _, process = _execute(work, records, task_id, subset, reference, EVALUATOR)
+            command, process = _execute(work, records, task_id, subset, reference, EVALUATOR)
+            reason = None
             if process.returncode:
-                raise EvaluationError(f"reference evaluator exited with status {process.returncode}")
-            raw, rates = _find_result(work)
-            stats = json.loads(rates.read_bytes())
-            if task_id in stats.get("failed_tasks", []) or stats.get("gt_pass_rate") == 0:
                 outcomes[task_id] = "failed"
+                reason = f"reference evaluator exited with status {process.returncode}"
             else:
-                item = _result(json.loads(raw.read_bytes()), stats, task_id)
-                outcomes[task_id] = "passed" if item["status"] == "pass" else "failed"
+                try:
+                    raw, rates = _find_result(work)
+                    stats = json.loads(rates.read_bytes())
+                    if task_id in stats.get("failed_tasks", []) or stats.get("gt_pass_rate") == 0:
+                        outcomes[task_id] = "failed"
+                        reason = "ground-truth validation failed"
+                    else:
+                        item = _result(json.loads(raw.read_bytes()), stats, task_id)
+                        outcomes[task_id] = "passed" if item["status"] == "pass" else "failed"
+                        if outcomes[task_id] == "failed":
+                            reason = f"reference status {item['status']}"
+                except EvaluationError as error:
+                    outcomes[task_id] = "failed"
+                    reason = str(error)
+            _keep_reference_log(logs, task_id, command, process, work, outcomes[task_id], reason)
     return outcomes
 
 

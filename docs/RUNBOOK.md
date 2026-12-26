@@ -158,6 +158,21 @@ For the five-task pilot, use `--experiment bcb-nonhard-pilot-v002`,
 `--config configs/experiments/pilot-v002.yaml` and `--limit 5` in every command,
 including `validate-evaluator`. Rebuild the gateway first.
 
+For the BigCodeBench-Hard baseline with three replications, use
+`--experiment bcb-hard-baseline-r3-v001 --phase main --subset hard`,
+`--config configs/experiments/bcb-hard-baseline-r3.yaml`, no `--limit`, and add
+`--authorized-full-hard-task-set` to `run`. It plans 148 x 3 = 444 sessions.
+Validation must report all 148 references as passed before freeze is accepted.
+
+Every `validate-evaluator` pass keeps the evaluator output for each reference in
+`$HOST_DATA_DIR/trusted/reference-work/logs/<timestamp>/<task>/`
+(`summary.json`, `evaluator-stdout.log`, `evaluator-stderr.log` and result files).
+Read `summary.json` of a failed task first. These logs contain reference code;
+they stay in the trusted area and are never exported.
+
+Check free disk before a long run with `df -h`. The run stops when free space
+falls below `MIN_FREE_DISK_GIB` (default 5).
+
 Expected stop-and-fix points:
 
 - Missing `--yes-i-approve-provider-usage` blocks provider calls.

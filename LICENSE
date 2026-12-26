@@ -1,0 +1,49 @@
+U-Harness Thesis Research License, Version 1.0
+
+Copyright (c) 2026 mcpe500. All rights reserved.
+
+This repository ("the Software") contains source code, configuration and
+documentation written for a master's thesis research project. It is not open
+source. This license applies to every version of the Software published on or
+after 27 December 2026.
+
+1. Permitted use
+
+   You may read the Software, and run it unmodified, only to supervise,
+   examine, review or reproduce the results of the thesis research for which it
+   was written. Any other use requires prior written permission from the
+   copyright holder.
+
+2. Prohibited use
+
+   Without prior written permission from the copyright holder you may not:
+
+   a. use the Software, in whole or in part, to train, fine-tune, distill,
+      evaluate, benchmark or ground any artificial intelligence or machine
+      learning model or system;
+   b. give the Software, in whole or in part, to any artificial intelligence
+      system as input, context or retrieval data, including Claude by
+      Anthropic, other large language models, AI assistants and AI code
+      generators;
+   c. include the Software in any dataset, corpus, index or collection, or
+      collect it by scraping, crawling or other automated text and data mining.
+      The copyright holder expressly reserves all text and data mining rights,
+      including under Article 4(3) of Directive (EU) 2019/790;
+   d. copy, modify, merge, publish, distribute, sublicense or sell the Software
+      or works derived from it, or use it for any commercial purpose.
+
+3. Copyright holder
+
+   These restrictions bind everyone except the copyright holder, who keeps all
+   rights in the Software.
+
+4. Termination
+
+   Any use that breaks this license ends your permission to use the Software
+   immediately and without notice.
+
+5. No warranty
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.

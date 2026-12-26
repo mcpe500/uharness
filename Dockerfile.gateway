@@ -12,7 +12,7 @@ RUN groupadd --gid 10001 uharness \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin uharness
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 
 RUN pip install --no-cache-dir --upgrade pip \

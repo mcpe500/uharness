@@ -170,6 +170,21 @@ Every `validate-evaluator` pass keeps the evaluator output for each reference in
 Read `summary.json` of a failed task first. These logs contain reference code;
 they stay in the trusted area and are never exported.
 
+Start the evaluator egress proxy once before validation or scoring. Create its
+directories as the user that runs the CLI, so the proxy writes files that user can read:
+
+```bash
+mkdir -p "$HOST_DATA_DIR/trusted/evaluator-egress/ca" "$HOST_DATA_DIR/trusted/evaluator-egress/logs"
+docker compose up -d evaluator-egress
+ls "$HOST_DATA_DIR/trusted/evaluator-egress/ca/mitmproxy-ca-cert.pem"
+tail -1 "$HOST_DATA_DIR/trusted/evaluator-egress/logs/egress.jsonl"   # proxy_started
+```
+
+The evaluator can fetch only the URLs in `configs/evaluator-egress/allowed-urls.txt`.
+Blocked URLs appear in `egress.jsonl` with `"allowed": false` and in each evaluation's
+`suspicion.egress.blocked_urls`. Changing the allowlist changes the reference evidence,
+so validate again afterwards.
+
 Check free disk before a long run with `df -h`. The run stops when free space
 falls below `MIN_FREE_DISK_GIB` (default 5).
 

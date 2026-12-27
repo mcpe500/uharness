@@ -77,7 +77,38 @@ services:
     networks:
       export-published: {}
 
+  # The official evaluator has no direct internet route. It may fetch only the exact URLs
+  # in configs/evaluator-egress/allowed-urls.txt through this proxy, which logs every request.
+  evaluator-egress:
+    image: mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687
+    restart: unless-stopped
+    init: true
+    command:
+      - mitmdump
+      - --listen-port
+      - "3128"
+      - --set
+      - block_global=false
+      - --set
+      - flow_detail=0
+      - -s
+      - /addon/allowlist.py
+    volumes:
+      - ./configs/evaluator-egress:/addon:ro
+      - ${HOST_DATA_DIR}/trusted/evaluator-egress/ca:/home/mitmproxy/.mitmproxy
+      - ${HOST_DATA_DIR}/trusted/evaluator-egress/logs:/logs
+    networks:
+      evaluator-internal:
+        aliases:
+          - evaluator-egress
+      evaluator-egress: {}
+
 networks:
+  evaluator-internal:
+    name: uharness-evaluator-internal
+    internal: true
+  evaluator-egress:
+    name: uharness-evaluator-egress
   agent-internal:
     name: uharness-agent-internal
     internal: true

@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file. The format foll
 - Raise the evaluator address-space and data limits from 5120 MB to 30720 MB, the BigCodeBench 0.2.5 defaults. The container memory cap stays at 3 GB. Runs recorded before this change used 5120 MB; their reference evidence no longer matches and must be regenerated.
 - Reference validation now evaluates every selected ID even when one crashes, records a crash as `failed`, and keeps each evaluator's stdout, stderr, result files and a summary under `trusted/reference-work/logs/`.
 - Add `configs/experiments/bcb-hard-baseline-r3.yaml`: the full 148-task Hard baseline in the `main` phase with three replications (444 sessions).
+- Route the official evaluator through the `evaluator-egress` proxy (mitmproxy 12.3.2, pinned digest). It forwards only the exact URLs in `configs/evaluator-egress/allowed-urls.txt`, which come from the texts, references and tests of BigCodeBench-Hard tasks 101, 177, 590, 655 and 1012, and blocks and logs everything else. The official setup gives the evaluator full internet; `--network none` made these five references fail. Codex keeps no internet access.
+- Scan every candidate solution before evaluation and store the scan, plus the proxy events of that evaluation, in `evaluation.json`, the evaluations table and the session artifacts (`suspicion-scan.json`, `evaluator-egress.jsonl`). Reference validation keeps `egress.jsonl` per task. A missing proxy log blocks evaluation.
 - Replace the Apache-2.0 declaration with the U-Harness Thesis Research License. AI training, AI input and text and data mining are prohibited.
 
 ## [0.1.0] — 2026-12-11

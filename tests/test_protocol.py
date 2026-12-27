@@ -48,6 +48,11 @@ class Launch(Fixture):
         self.tasks = [{"id": k, "prompt": "synthetic"} for k in ("one", "two")]
         self.records = self.root / "fixture"
         self.records.write_text("synthetic")
+        for egress in (self.root / "evaluator-egress", self.root / "trusted/evaluator-egress"):
+            (egress / "ca").mkdir(parents=True)
+            (egress / "logs").mkdir()
+            (egress / "ca/mitmproxy-ca-cert.pem").write_text("synthetic")
+            (egress / "logs/egress.jsonl").write_text("")
         self.config = cli._experiment_config(protocol.ROOT / "configs/experiments/non-hard-pilot.yaml")
         self.manifest = {
             "repository": self.config["dataset_repository"], "revision": self.config["dataset_revision"],
@@ -91,10 +96,13 @@ class Launch(Fixture):
         seen = []
 
         def fake_docker(command, **kwargs):
-            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertEqual(command[command.index("--network") + 1], evaluation.EGRESS_NETWORK)
+            self.assertIn(f"HTTPS_PROXY={evaluation.EGRESS_PROXY}", command)
             self.assertIn(evaluation.EVALUATOR, command)
             task = command[command.index("--selective_evaluate") + 1]
             seen.append(task)
+            with (self.root / "evaluator-egress/logs/egress.jsonl").open("a") as log:
+                log.write(json.dumps({"event": "request", "url": f"https://example.test/{task}", "allowed": False}) + "\n")
             work = Path(command[command.index("--volume") + 1].split(":")[0])
             atomic_json(work / "fixture_eval_results.json", {"eval": {task: [{"status": "pass"}]}})
             atomic_json(work / "fixture_pass_at_k.json", {"gt_pass_rate": 1})
@@ -107,6 +115,43 @@ class Launch(Fixture):
         self.assertEqual(protocol.check_evidence(self.root, spec, proof["reference_sha256"], None), [])
         summaries = sorted((self.root / "reference-work/logs").glob("*/*/summary.json"))
         self.assertEqual([json.loads(p.read_bytes())["outcome"] for p in summaries], ["passed", "passed"])
+        # Each reference keeps only the egress events of its own evaluator run.
+        self.assertEqual([json.loads(p.read_bytes())["egress"]["blocked_urls"] for p in summaries],
+                         [["https://example.test/one"], ["https://example.test/two"]])
+
+    def test_reference_validation_requires_the_egress_proxy(self):
+        (self.root / "evaluator-egress/logs/egress.jsonl").unlink()
+        spec = protocol.binding(["one"], self.manifest, "pilot")
+        with patch.object(protocol, "resolved_image_digest", return_value=evaluation.EVALUATOR):
+            with self.assertRaisesRegex(evaluation.EvaluationError, "egress"):
+                protocol.make_evidence(self.root, spec, self.records)
+
+    def test_every_evaluation_records_scan_and_egress(self):
+        self.db.create_experiment("scan", "smoke", {"id": "scan"}, [{"id": "one"}], 1, "rev", "checksum", 0, "v")
+        sid = self.db.start_session(self.db.next_slot("scan")["id"], token_hash=sha256_bytes(b"synthetic"))["id"]
+        self.db.finish_session(sid, "completed", "codex_exit")
+        solution = b"import requests\nURL = 'https://huggingface.co/datasets/bigcode/bigcodebench'\n"
+
+        def fake_execute(work, *rest):
+            with (self.root / "trusted/evaluator-egress/logs/egress.jsonl").open("a") as log:
+                log.write(json.dumps({"event": "request", "url": "https://huggingface.co/x", "allowed": False}) + "\n")
+            atomic_json(work / "x_eval_results.json", {"eval": {"one": [{"status": "fail"}]}})
+            atomic_json(work / "x_pass_at_k.json", {"gt_pass_rate": 1})
+            return ["synthetic"], subprocess.CompletedProcess([], 0, b"", b"")
+
+        with (patch.object(evaluation, "resolved_image_digest", return_value=evaluation.EVALUATOR),
+              patch.object(evaluation, "_execute", side_effect=fake_execute)):
+            result = evaluation.evaluate_solution(
+                self.db, self.artifacts, self.root / "runtime", "scan", sid, "one", "full",
+                self.records, solution, evaluation.EVALUATOR, records_sha256=sha256_file(self.records))
+        scan = result["suspicion"]
+        self.assertTrue(scan["suspicious"])
+        self.assertEqual({m["rule"] for m in scan["matches"]}, {"benchmark_name", "huggingface"})
+        self.assertEqual(scan["egress"]["blocked_urls"], ["https://huggingface.co/x"])
+        stored = json.loads(self.db.query("SELECT result_json FROM evaluations")[0]["result_json"])
+        self.assertEqual(stored["suspicion"], scan)
+        clean = evaluation.scan_solution(b"def task_func():\n    return 1\n")
+        self.assertEqual((clean["matches"], clean["suspicious"]), ([], False))
 
     def test_reference_crash_is_logged_and_validation_continues(self):
         self.records.write_text("".join(json.dumps({"task_id": t["id"], "code_prompt": "def synthetic():",

@@ -44,7 +44,8 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
     for key, value in expected.items():
         if canonical_bytes(config.get(key)) != canonical_bytes(value):
             raise RuntimeError(f"protocol mismatch: {key}")
-    allowed = set(expected) | {"replications", "launch_requires", "task_limit", "exclude_hard_task_ids", "docker_network"}
+    allowed = set(expected) | {"replications", "launch_requires", "task_limit", "exclude_hard_task_ids", "docker_network",
+                              "known_reference_failures"}
     if set(config) - allowed or config.get("docker_network", NETWORK) != NETWORK:
         raise RuntimeError("unsupported configuration or network override")
     gates = config.get("launch_requires", {})
@@ -71,6 +72,10 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
     tasks = rows[:args.limit]
     if not tasks or len({t["id"] for t in tasks}) != len(tasks):
         raise RuntimeError("empty or duplicate task selection")
+    known = config.get("known_reference_failures", {})
+    if (not isinstance(known, dict) or set(known) - {t["id"] for t in tasks}
+            or any(not isinstance(v, str) or not v.strip() for v in known.values())):
+        raise RuntimeError("known reference failures must name selected tasks with a reason")
     return tasks
 
 
@@ -102,14 +107,16 @@ def make_evidence(root: Path, spec: dict[str, Any], records: Path) -> dict[str, 
     return {"reference_sha256": key, "validated": len(outcomes), "failed": list(k for k, v in outcomes.items() if v != "passed")}
 
 
-def check_evidence(root: Path, spec: dict[str, Any], key: str, approval: str | None) -> list[str]:
+def check_evidence(root: Path, spec: dict[str, Any], key: str, approval: str | None,
+                   known: dict[str, str] | None = None) -> list[str]:
+    """Return failed references to exclude. Known failures listed in the protocol stay scored."""
     proof = json.loads((root / "reference-gates" / f"{require_safe_component(key)}.json").read_bytes())
     if digest(proof) != key or digest(proof["binding"]) != digest(spec):
         raise RuntimeError("reference evidence does not match the selected protocol")
     outcomes = proof["outcomes"]
     if set(outcomes) != set(spec["ids"]) or set(outcomes.values()) - {"passed", "failed"}:
         raise RuntimeError("incomplete reference evidence")
-    failed = sorted(k for k, v in outcomes.items() if v == "failed")
+    failed = sorted(k for k, v in outcomes.items() if v == "failed" and k not in (known or {}))
     if approval is not None:
         require_safe_component(approval, "special approval ID")
         if spec["phase"] != "exploratory" or not failed:
@@ -217,7 +224,7 @@ def runtime_identity(settings: Settings, agent: str) -> dict[str, Any]:
 def frozen_plan(args: Any, settings: Settings, config: dict[str, Any], spec: dict[str, Any],
                 tasks: list[dict[str, Any]]) -> dict[str, Any]:
     excluded = check_evidence(settings.data_dir / "trusted", spec, args.reference_sha256,
-                              args.approve_exploratory_exception)
+                              args.approve_exploratory_exception, config.get("known_reference_failures"))
     if args.evaluator_image != EVALUATOR:
         raise RuntimeError("unexpected evaluator image")
     if args.model_catalog.is_symlink() or not args.model_catalog.is_file():

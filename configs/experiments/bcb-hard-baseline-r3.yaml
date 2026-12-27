@@ -34,6 +34,12 @@ evaluator:
   max_as_limit_mb: 30720
   max_data_limit_mb: 30720
   max_stack_limit_mb: 10
+# The official evaluator scores every task and only warns when a reference fails.
+# These references fail for reasons outside U-Harness, checked on 2026-12-28.
+# Their tasks are still run and scored, and results are reported with and without them.
+known_reference_failures:
+  BigCodeBench/101: "lib.stat.cmu.edu does not answer (connection timeout), so the Boston data cannot be downloaded"
+  BigCodeBench/590: "en.wikibooks.org answers HTTP 403 to the default Python-urllib User-Agent used by the task"
 launch_requires:
   provider_policy_approval: true
   live_provider_gate: true

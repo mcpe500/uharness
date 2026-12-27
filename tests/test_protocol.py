@@ -177,11 +177,53 @@ class Launch(Fixture):
         self.assertEqual(json.loads((log / "summary.json").read_bytes())["returncode"], 137)
         with self.assertRaises(RuntimeError):
             protocol.check_evidence(self.root, spec, proof["reference_sha256"], None)
+        # A failure the protocol lists with a reason does not block, and its task stays scored.
+        self.assertEqual(protocol.check_evidence(self.root, spec, proof["reference_sha256"], None,
+                                                 {"one": "synthetic reason"}), [])
+        with self.assertRaises(RuntimeError):
+            protocol.check_evidence(self.root, spec, proof["reference_sha256"], None, {"two": "synthetic reason"})
 
     def test_hard_baseline_config_runs_three_replications(self):
         config = cli._experiment_config(protocol.ROOT / "configs/experiments/bcb-hard-baseline-r3.yaml")
         self.assertEqual((config["phase"], config["subset"], config["replications"]), ("main", "hard", 3))
         self.assertEqual(config["evaluator"], evaluation.EVALUATOR_SETTINGS)
+        self.assertEqual(set(config["known_reference_failures"]), {"BigCodeBench/101", "BigCodeBench/590"})
+
+    def test_known_reference_failure_is_scored_like_the_official_evaluator(self):
+        self.db.create_experiment("known", "smoke", {"id": "known"}, [{"id": "one"}, {"id": "two"}], 1,
+                                  "rev", "checksum", 0, "v")
+        sessions = []
+        for _ in range(2):
+            sid = self.db.start_session(self.db.next_slot("known")["id"], token_hash=sha256_bytes(b"synthetic"))["id"]
+            self.db.finish_session(sid, "completed", "codex_exit")
+            sessions.append(sid)
+
+        def fake_execute(work, records, task_id, *rest):
+            atomic_json(work / "x_eval_results.json", {"eval": {task_id: [{"status": "fail"}]}})
+            atomic_json(work / "x_pass_at_k.json", {"gt_pass_rate": 0, "failed_tasks": [task_id]})
+            return ["synthetic"], subprocess.CompletedProcess([], 0, b"", b"")
+
+        with (patch.object(evaluation, "resolved_image_digest", return_value=evaluation.EVALUATOR),
+              patch.object(evaluation, "_execute", side_effect=fake_execute)):
+            known = evaluation.evaluate_solution(
+                self.db, self.artifacts, self.root / "runtime", "known", sessions[0], "one", "full",
+                self.records, b"x = 1\n", evaluation.EVALUATOR, records_sha256=sha256_file(self.records),
+                known_reference_failure=True)
+            with self.assertRaisesRegex(evaluation.EvaluationError, "ground-truth"):
+                evaluation.evaluate_solution(
+                    self.db, self.artifacts, self.root / "runtime", "known", sessions[1], "two", "full",
+                    self.records, b"x = 1\n", evaluation.EVALUATOR, records_sha256=sha256_file(self.records))
+        self.assertEqual((known["outcome"], known["reference_failed"], known["known_reference_failure"]),
+                         ("fail", True, True))
+
+    def test_known_reference_failures_must_name_selected_tasks(self):
+        args = cli._parser().parse_args(["validate-evaluator", "--phase", "pilot", "--experiment",
+            self.config["experiment_id"], "--config", "fixture", "--subset", "full", "--limit", "2",
+            "--exclude-hard-task-ids"])
+        for known in ({"missing": "reason"}, {"one": " "}):
+            with self.assertRaises(RuntimeError):
+                protocol.select_tasks(args, {**self.config, "known_reference_failures": known},
+                                      self.tasks, self.manifest, self.settings)
 
     def test_pilot_cannot_include_hard(self):
         args = cli._parser().parse_args(["validate-evaluator", "--phase", "pilot", "--experiment",

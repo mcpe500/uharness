@@ -185,6 +185,11 @@ Blocked URLs appear in `egress.jsonl` with `"allowed": false` and in each evalua
 `suspicion.egress.blocked_urls`. Changing the allowlist changes the reference evidence,
 so validate again afterwards.
 
+A reference listed under `known_reference_failures` in the experiment config may
+fail without blocking launch; its task is still run and scored, and each evaluation
+records `reference_failed`. Report results with and without those tasks. Any other
+failed reference blocks launch.
+
 Check free disk before a long run with `df -h`. The run stops when free space
 falls below `MIN_FREE_DISK_GIB` (default 5).
 

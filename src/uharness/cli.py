@@ -492,6 +492,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
                     solution_path.read_bytes(),
                     args.evaluator_image,
                     records_sha256=spec["dataset"]["private_records"]["sha256"],
+                    known_reference_failure=task["id"] in configuration.get("known_reference_failures", {}),
                 )
             except EvaluationError as error:
                 # The failed evaluation is already recorded as not_evaluated with its error.

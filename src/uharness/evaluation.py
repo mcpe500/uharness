@@ -126,6 +126,8 @@ def _execute(work: Path, private_records: Path, task_id: str, subset: str, solut
         "docker", "run", "--pull=never", "--rm", "--network", EGRESS_NETWORK, "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
         "--memory", "3g", "--cpus", "1.5", "--tmpfs", "/tmp:rw,nosuid,size=512m",
+        # Some tasks call nltk.download(); NLTK 3.8 stores corpora under the evaluator user's home.
+        "--tmpfs", "/home/bigcodebenchuser/nltk_data:rw,nosuid,size=256m,mode=1777",
         "--volume", f"{work.resolve()}:/app/work:rw",
         "--volume", f"{private_records.resolve()}:/app/dataset/private-records.jsonl:ro",
         "--env", "BIGCODEBENCH_OVERRIDE_PATH=/app/dataset/private-records.jsonl",
@@ -149,8 +151,15 @@ def _execute(work: Path, private_records: Path, task_id: str, subset: str, solut
     return command, subprocess.run(command, capture_output=True, timeout=24 * 60 * 60)
 
 
-def _result(raw: dict[str, Any], rates: dict[str, Any], task_id: str) -> dict[str, Any]:
-    if task_id in rates.get("failed_tasks", []) or rates.get("gt_pass_rate") != 1:
+def _reference_failed(rates: dict[str, Any], task_id: str) -> bool:
+    return task_id in rates.get("failed_tasks", []) or rates.get("gt_pass_rate") != 1
+
+
+def _result(raw: dict[str, Any], rates: dict[str, Any], task_id: str,
+            allow_reference_failure: bool = False) -> dict[str, Any]:
+    # The official evaluator scores a sample even when its reference fails, and only warns.
+    # U-Harness does the same only for tasks the protocol lists as known reference failures.
+    if _reference_failed(rates, task_id) and not allow_reference_failure:
         raise EvaluationError("ground-truth validation failed for this task")
     results = raw.get("eval", {}).get(task_id, [])
     if len(results) != 1 or results[0].get("status") not in {"pass", "fail", "timeout"}:
@@ -232,6 +241,7 @@ def evaluate_solution(
     evaluator_image: str,
     *,
     records_sha256: str,
+    known_reference_failure: bool = False,
 ) -> dict[str, Any]:
     """Run only after Codex exits; hidden tests never enter the agent mount namespace."""
     session = database.session(session_id)
@@ -254,6 +264,7 @@ def evaluate_solution(
     egress_events: list[dict[str, Any]] = []
     egress_error = None
     image_reference = evaluator_image
+    reference_failed = None
     command: list[str] = []
     return_code = None
     raw_ref = None
@@ -287,7 +298,8 @@ def evaluate_solution(
         artifacts.write_bytes("raw-eval-results.json", result_path.read_bytes(), "application/json")
         artifacts.write_bytes("pass-at-k.json", pass_path.read_bytes(), "application/json")
         raw_ref = "raw-eval-results.json"
-        item = _result(raw_result, pass_at_k, task_id)
+        reference_failed = _reference_failed(pass_at_k, task_id)
+        item = _result(raw_result, pass_at_k, task_id, known_reference_failure)
         evaluated_solution = item.get("solution")
         if isinstance(evaluated_solution, str):
             artifacts.write_text("evaluated-solution.py", evaluated_solution)
@@ -316,6 +328,8 @@ def evaluate_solution(
         "pass_at_k": pass_at_k or None,
         "command": command,
         "evaluator_network": EGRESS_NETWORK,
+        "known_reference_failure": known_reference_failure,
+        "reference_failed": reference_failed,
         "suspicion": suspicion,
         "created_at": utc_now(),
     }

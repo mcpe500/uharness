@@ -17,3 +17,4 @@ https://en.wikibooks.org/wiki/Main_Page
 # BigCodeBench/1012: the tests download these files.
 https://www.learningcontainer.com/wp-content/uploads/2020/05/sample-zip-file.zip
 https://drive.google.com/uc?export=download&id=1MRyf-bpPYb7hT3Oj4ZK35O-fzM2_HZ7A
+https://drive.usercontent.google.com/download?id=1MRyf-bpPYb7hT3Oj4ZK35O-fzM2_HZ7A&export=download

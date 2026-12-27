@@ -83,8 +83,21 @@ services:
     image: mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687
     restart: unless-stopped
     init: true
+    # Skip the image entrypoint: it runs usermod with the host directory's group, which
+    # fails when that group does not exist in the image. mitmdump runs as container root
+    # with only DAC_OVERRIDE, so it can write into the CLI user's private directories.
+    entrypoint: ["mitmdump"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges
+    environment:
+      HOME: /home/mitmproxy
     command:
-      - mitmdump
+      - --set
+      - confdir=/home/mitmproxy/.mitmproxy
       - --listen-port
       - "3128"
       - --set

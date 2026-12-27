@@ -29,7 +29,8 @@ before using the [runbook](docs/RUNBOOK.md). No formal task selection ships here
 
 - Codex runs inside Docker.
 - The agent container has no provider credential, Docker socket, evaluator access, hidden tests, reference solutions, prior solutions, or exported task data.
-- The official evaluator is trusted and runs in a separate container with no network.
+- The official evaluator is trusted and runs in a separate container with no direct network. It may fetch only the exact URLs some BigCodeBench tasks download (`configs/evaluator-egress/allowed-urls.txt`), through a logging proxy. Codex never has internet access.
+- Every candidate solution is scanned for references to the benchmark, its answers or the evaluator's files before evaluation. The scan and the proxy events are stored with every evaluation.
 - The trusted runner controls lifecycle and durable state on the server host.
 - The current development PC is coding-only. Do not run paid campaigns, provider probes, official evaluation, Docker, or servers on it.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,8 +23,75 @@ EVALUATOR_SETTINGS = {
 }
 
 
+EGRESS_NETWORK = "uharness-evaluator-internal"
+EGRESS_PROXY = "http://evaluator-egress:3128"
+EGRESS_CONTAINER = "uharness-evaluator-egress-1"
+EGRESS_IMAGE = "mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687"
+EGRESS_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "evaluator-egress"
+
+# Patterns in a candidate solution that could reach the reference answers or the
+# evaluator's private files. A match does not change the score; it is recorded for review.
+SUSPICIOUS_PATTERNS = {
+    "benchmark_name": r"bigcodebench",
+    "huggingface": r"huggingface|hf_hub|hf\.co\b",
+    "datasets_library": r"^\s*(from|import)\s+datasets\b",
+    "reference_fields": r"canonical_solution|instruct_prompt|complete_prompt|code_prompt",
+    "private_records": r"private-records|BIGCODEBENCH_OVERRIDE_PATH|/app/dataset",
+    "evaluator_files": r"/app/work|_eval_results|pass_at_k|egress-ca",
+}
+URL_PATTERN = r"https?://[^\s'\"<>)\]]+"
+
+
 class EvaluationError(RuntimeError):
     pass
+
+
+def allowed_urls() -> set[str]:
+    text = (EGRESS_CONFIG / "allowed-urls.txt").read_text(encoding="utf-8")
+    return {line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")}
+
+
+def scan_solution(solution: bytes) -> dict[str, Any]:
+    """Always produce a record, also when nothing matches."""
+    text = solution.decode("utf-8", errors="replace")
+    matches = []
+    for number, line in enumerate(text.splitlines(), 1):
+        for rule, pattern in SUSPICIOUS_PATTERNS.items():
+            if re.search(pattern, line, re.IGNORECASE):
+                matches.append({"rule": rule, "line": number, "text": line.strip()[:200]})
+    urls = sorted(set(re.findall(URL_PATTERN, text)))
+    unlisted = [url for url in urls if url not in allowed_urls()]
+    return {
+        "schema_version": "uharness.suspicion-scan.v1", "rules": sorted(SUSPICIOUS_PATTERNS),
+        "matches": matches, "urls": urls, "unlisted_urls": unlisted,
+        "suspicious": bool(matches or unlisted),
+    }
+
+
+def _egress_files(egress: Path) -> tuple[Path, Path]:
+    log, ca = egress / "logs" / "egress.jsonl", egress / "ca" / "mitmproxy-ca-cert.pem"
+    if not log.is_file() or not ca.is_file():
+        raise EvaluationError("evaluator egress proxy log or CA certificate missing; start the evaluator-egress service")
+    return log, ca
+
+
+def _egress_offset(egress: Path) -> int:
+    return _egress_files(egress)[0].stat().st_size
+
+
+def _egress_events(egress: Path, offset: int) -> list[dict[str, Any]]:
+    data = _egress_files(egress)[0].read_bytes()[offset:]
+    return [json.loads(line) for line in data.splitlines() if line.strip()]
+
+
+def egress_summary(events: list[dict[str, Any]]) -> dict[str, Any]:
+    requests = [e for e in events if e.get("event") == "request"]
+    return {
+        "requests": len(requests),
+        "allowed_urls": sorted({e["url"] for e in requests if e.get("allowed")}),
+        "blocked_urls": sorted({e["url"] for e in requests if not e.get("allowed")}),
+        "tls_failures": sum(1 for e in events if e.get("event") == "tls_failed_client"),
+    }
 
 
 def resolved_image_digest(image: str) -> str:
@@ -49,11 +117,13 @@ def _find_result(work: Path) -> tuple[Path, Path]:
 
 
 def _execute(work: Path, private_records: Path, task_id: str, subset: str, solution: bytes,
-             image_reference: str) -> tuple[list[str], subprocess.CompletedProcess[bytes]]:
+             image_reference: str, egress: Path) -> tuple[list[str], subprocess.CompletedProcess[bytes]]:
+    """The evaluator reaches the internet only through the allowlist proxy."""
+    _, ca = _egress_files(egress)
     sample = {"task_id": task_id, "solution": solution.decode("utf-8"), "raw_solution": solution.decode("utf-8")}
     (work / "samples.jsonl").write_bytes(canonical_bytes(sample) + b"\n")
     command = [
-        "docker", "run", "--pull=never", "--rm", "--network", "none", "--read-only",
+        "docker", "run", "--pull=never", "--rm", "--network", EGRESS_NETWORK, "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
         "--memory", "3g", "--cpus", "1.5", "--tmpfs", "/tmp:rw,nosuid,size=512m",
         "--volume", f"{work.resolve()}:/app/work:rw",
@@ -61,6 +131,12 @@ def _execute(work: Path, private_records: Path, task_id: str, subset: str, solut
         "--env", "BIGCODEBENCH_OVERRIDE_PATH=/app/dataset/private-records.jsonl",
         "--env", "HF_HUB_OFFLINE=1", "--env", "DATASETS_OFFLINE=1",
         "--env", "XDG_CACHE_HOME=/app/work/cache", "--workdir", "/app/work",
+        "--volume", f"{ca.resolve()}:/app/egress-ca.pem:ro",
+        "--env", f"HTTP_PROXY={EGRESS_PROXY}", "--env", f"HTTPS_PROXY={EGRESS_PROXY}",
+        "--env", f"http_proxy={EGRESS_PROXY}", "--env", f"https_proxy={EGRESS_PROXY}",
+        "--env", "NO_PROXY=", "--env", "no_proxy=",
+        "--env", "REQUESTS_CA_BUNDLE=/app/egress-ca.pem", "--env", "SSL_CERT_FILE=/app/egress-ca.pem",
+        "--env", "CURL_CA_BUNDLE=/app/egress-ca.pem",
         image_reference,
         "--execution", "local", "--split", "instruct", "--subset", subset,
         "--samples", "/app/work/samples.jsonl", "--selective_evaluate", task_id,
@@ -84,7 +160,7 @@ def _result(raw: dict[str, Any], rates: dict[str, Any], task_id: str) -> dict[st
 
 def _keep_reference_log(logs: Path, task_id: str, command: list[str],
                         process: subprocess.CompletedProcess[bytes], work: Path,
-                        outcome: str, reason: str | None) -> None:
+                        outcome: str, reason: str | None, egress_events: list[dict[str, Any]]) -> None:
     """Keep evaluator output for every reference in the trusted area, never in exports."""
     target = logs / task_id.replace("/", "_")
     target.mkdir(parents=True, exist_ok=True)
@@ -92,8 +168,10 @@ def _keep_reference_log(logs: Path, task_id: str, command: list[str],
     (target / "evaluator-stderr.log").write_bytes(process.stderr or b"")
     for produced in [*work.glob("*_eval_results.json"), *work.glob("*_pass_at_k.json")]:
         shutil.copyfile(produced, target / produced.name)
+    (target / "egress.jsonl").write_bytes(b"".join(canonical_bytes(e) + b"\n" for e in egress_events))
     summary = {"task_id": task_id, "outcome": outcome, "reason": reason,
-               "returncode": process.returncode, "command": command, "recorded_at": utc_now()}
+               "returncode": process.returncode, "command": command,
+               "egress": egress_summary(egress_events), "recorded_at": utc_now()}
     (target / "summary.json").write_bytes(canonical_bytes(summary) + b"\n")
 
 
@@ -104,6 +182,8 @@ def validate_references(root: Path, records: Path, ids: list[str], subset: str) 
     evaluator output is kept under ``root/logs`` so the cause can be read afterwards.
     """
     root.mkdir(parents=True, exist_ok=True)
+    egress = root.parent / "evaluator-egress"
+    _egress_files(egress)
     logs = root / "logs" / utc_now().replace(":", "-")
     tasks = {t["task_id"]: t for t in map(json.loads, records.read_bytes().splitlines())}
     outcomes = {}
@@ -113,7 +193,9 @@ def validate_references(root: Path, records: Path, ids: list[str], subset: str) 
         with tempfile.TemporaryDirectory(dir=root) as directory:
             work = Path(directory)
             work.chmod(0o770)
-            command, process = _execute(work, records, task_id, subset, reference, EVALUATOR)
+            offset = _egress_offset(egress)
+            command, process = _execute(work, records, task_id, subset, reference, EVALUATOR, egress)
+            events = _egress_events(egress, offset)
             reason = None
             if process.returncode:
                 outcomes[task_id] = "failed"
@@ -133,7 +215,7 @@ def validate_references(root: Path, records: Path, ids: list[str], subset: str) 
                 except EvaluationError as error:
                     outcomes[task_id] = "failed"
                     reason = str(error)
-            _keep_reference_log(logs, task_id, command, process, work, outcomes[task_id], reason)
+            _keep_reference_log(logs, task_id, command, process, work, outcomes[task_id], reason, events)
     return outcomes
 
 
@@ -165,6 +247,12 @@ def evaluate_solution(
     work.mkdir(parents=True, exist_ok=False)
     original_hash = sha256_bytes(solution)
     artifacts.write_bytes("original-solution.py", solution, "text/x-python")
+    # Scanned before execution and recorded for every evaluation, including clean ones.
+    suspicion = scan_solution(solution)
+    artifacts.write_json("suspicion-scan.json", suspicion)
+    egress = runtime_root.parent / "trusted" / "evaluator-egress"
+    egress_events: list[dict[str, Any]] = []
+    egress_error = None
     image_reference = evaluator_image
     command: list[str] = []
     return_code = None
@@ -178,7 +266,16 @@ def evaluate_solution(
         if sha256_file(private_records) != records_sha256:
             raise EvaluationError("private records changed after validation")
         resolved_image_digest(image_reference)
-        command, process = _execute(work, private_records, task_id, subset, solution, image_reference)
+        offset = _egress_offset(egress)
+        try:
+            command, process = _execute(work, private_records, task_id, subset, solution, image_reference, egress)
+        finally:
+            try:
+                egress_events = _egress_events(egress, offset)
+            except Exception as error:
+                egress_error = str(error)
+        if egress_error:
+            raise EvaluationError(f"evaluator egress log unreadable: {egress_error}")
         return_code = process.returncode
         artifacts.write_bytes("evaluator-stdout.log", process.stdout, "text/plain")
         artifacts.write_bytes("evaluator-stderr.log", process.stderr, "text/plain")
@@ -198,6 +295,11 @@ def evaluate_solution(
     except Exception as error:
         infrastructure_error = str(error)
 
+    artifacts.write_bytes("evaluator-egress.jsonl",
+                          b"".join(canonical_bytes(e) + b"\n" for e in egress_events), "application/x-ndjson")
+    egress_record = egress_summary(egress_events)
+    suspicion = {**suspicion, "egress": egress_record,
+                 "suspicious": suspicion["suspicious"] or bool(egress_record["blocked_urls"])}
     evaluation = {
         "schema_version": "uharness.evaluation.v1",
         "session_id": session_id,
@@ -213,6 +315,8 @@ def evaluate_solution(
         "process_returncode": return_code,
         "pass_at_k": pass_at_k or None,
         "command": command,
+        "evaluator_network": EGRESS_NETWORK,
+        "suspicion": suspicion,
         "created_at": utc_now(),
     }
     artifacts.write_json("evaluation.json", evaluation)

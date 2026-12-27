@@ -1,0 +1,19 @@
+# Exact URLs the official evaluator may fetch. Every other request is blocked and logged.
+# Each URL comes from a BigCodeBench-Hard v0.1.4 task text, reference solution or test,
+# never from model output. Exact match only: scheme, host, path and query.
+
+# BigCodeBench/101: code_prompt loads the Boston Housing data.
+http://lib.stat.cmu.edu/datasets/boston
+
+# BigCodeBench/177 nltk.download('punkt') and BigCodeBench/655 nltk.download('stopwords').
+# nltk reads its index first (nltk.downloader.Downloader.DEFAULT_URL), then the package.
+https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/index.xml
+https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt.zip
+https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/stopwords.zip
+
+# BigCodeBench/590: the test fetches this page.
+https://en.wikibooks.org/wiki/Main_Page
+
+# BigCodeBench/1012: the tests download these files.
+https://www.learningcontainer.com/wp-content/uploads/2020/05/sample-zip-file.zip
+https://drive.google.com/uc?export=download&id=1MRyf-bpPYb7hT3Oj4ZK35O-fzM2_HZ7A

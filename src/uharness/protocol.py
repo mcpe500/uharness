@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .evaluation import EVALUATOR, EVALUATOR_SETTINGS, resolved_image_digest, validate_references
+from .evaluation import (EGRESS_CONFIG, EGRESS_CONTAINER, EGRESS_IMAGE, EGRESS_NETWORK, EGRESS_PROXY, EVALUATOR,
+                         EVALUATOR_SETTINGS, resolved_image_digest, validate_references)
 from .runner import AGENT_IMAGE, CODEX_SANDBOX_MODE, RunnerEnvironment, render_config
 from .util import atomic_json, canonical_bytes, require_safe_component, sha256_bytes, sha256_file, utc_now
 
@@ -78,7 +79,13 @@ def binding(ids: list[str], manifest: dict[str, Any], phase: str) -> dict[str, A
         "schema": "uharness.references.v1", "phase": phase, "ids": ids,
         "dataset": {k: manifest[k] for k in ("repository", "revision", "split", "subset",
                                              "private_records", "source_parquet", "task_ids_sha256")},
-        "evaluator": EVALUATOR, "settings": EVALUATOR_SETTINGS, "network": "none",
+        "evaluator": EVALUATOR, "settings": EVALUATOR_SETTINGS,
+        "network": {
+            "evaluator_network": EGRESS_NETWORK, "proxy": EGRESS_PROXY, "proxy_image": EGRESS_IMAGE,
+            "proxy_image_id": _read("docker", "inspect", EGRESS_CONTAINER, "--format", "{{.Image}}"),
+            "allowlist_sha256": sha256_file(EGRESS_CONFIG / "allowed-urls.txt"),
+            "proxy_addon_sha256": sha256_file(EGRESS_CONFIG / "allowlist.py"),
+        },
         "evaluator_image_id": _read("docker", "image", "inspect", EVALUATOR, "--format", "{{.Id}}"),
         "driver": sha256_file(Path(__file__).with_name("evaluation.py")),
     }

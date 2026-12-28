@@ -262,7 +262,13 @@ class Campaign:
                                      duration_ms=duration_ms,
                                      slot_state="completed" if reason == "solution_missing" else None, metadata=details)
         evaluation = None
-        if state == "completed":
+        if state == "completed" and (result or {}).get("success") is False:
+            # Official fb eval skips predictions whose infer run failed, so they are not resolved.
+            self.database.record_evaluation(
+                session_id, 0, f"featurebench-{FEATUREBENCH_VERSION}", sha256_bytes(patch.encode("utf-8")), "fail",
+                {"report": None, "skipped_by_official_eval": "infer success=false"}, None)
+            evaluation = {"outcome": "fail", "infrastructure_error": None}
+        elif state == "completed":
             evaluation = self.evaluate(session_id, instance, outputs[0], patch, artifacts)
         artifacts.finalize({"session_id": session_id, "state": state, "termination": reason, **details,
                             "evaluation": evaluation})

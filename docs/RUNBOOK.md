@@ -235,6 +235,28 @@ cannot be waived. Full Hard still requires `--authorized-full-hard-task-set`.
 An unexpected evaluator failure during scoring persists `not_evaluated` and
 blocks further sessions. Investigate without modifying historical data.
 
+## 8a. FeatureBench baseline
+
+The official FeatureBench harness runs and grades the tasks; U-Harness supplies the Codex
+configuration and records every model call through the gateway.
+
+1. Install the pinned package in its own environment (not the U-Harness `.venv`):
+   `uv venv -p /usr/bin/python3.12 ~/featurebench-env && VIRTUAL_ENV=~/featurebench-env uv pip install featurebench==0.3.0`.
+2. Recreate the gateway so it listens on host loopback port 18080: `docker compose up -d gateway`.
+3. Check free disk first. Docker here keeps each image both compressed and unpacked: the smallest
+   task image (packaging) takes about 27.6 GB (10.18 GB compressed plus 17.41 GB unpacked, measured
+   on 2026-12-28), and the gateway refuses model calls below `MIN_FREE_DISK_GIB`.
+4. With the repository `.env` loaded and the `docker` and `uhsrv` groups, run each step with
+   `PYTHONPATH=src ~/featurebench-env/bin/python -m uharness.featurebench <step> --config <config>`:
+   - `validate`: official gold-patch evaluation of every selected task; writes
+     `trusted/featurebench/<experiment>/reference.json`. `prepare` refuses any unlisted failure.
+   - `prepare`: creates the experiment and its slots, ordered by task image.
+   - `run`: one `fb infer` and one `fb eval` per slot; resumable; stops at `data/stop/<experiment>`.
+     With `remove_image_after_use: true` an image is removed once its last slot is done.
+   - `status`: the experiment summary.
+5. Start with `configs/experiments/featurebench-pilot-v001.yaml` (one task, one session). It is a
+   paid session: run it only with approval.
+
 ## 9. Check, publish, and verify
 
 Publication normally stops if a finalized session has no manifest. After

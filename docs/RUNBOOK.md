@@ -250,7 +250,11 @@ configuration and records every model call through the gateway.
    `PYTHONPATH=src ~/featurebench-env/bin/python -m uharness.featurebench <step> --config <config>`:
    - `validate`: official gold-patch evaluation of every selected task; writes
      `trusted/featurebench/<experiment>/reference.json`. `prepare` refuses any unlisted failure.
-   - `prepare`: creates the experiment and its slots, ordered by task image.
+   - `prepare`: creates the experiment and its slots, ordered by task image. With
+     `exclude_reference_failures: true`, every task whose gold patch failed is left out, and only
+     those; `trusted/featurebench/<experiment>/excluded.json` keeps, per task, the failing tests,
+     the `E` lines of the official test output and the cause, and the experiment configuration
+     keeps the task IDs with their cause.
    - `run`: one `fb infer` and one `fb eval` per slot; resumable; stops at `data/stop/<experiment>`.
      With `remove_image_after_use: true` an image is removed once its last slot is done
      (`validate` does the same). With `pack_finished_sessions: true` each finished session's

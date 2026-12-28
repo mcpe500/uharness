@@ -26,7 +26,7 @@ from ..disk import ensure_free_disk
 from ..security import Redactor
 from ..storage.artifacts import SessionArtifacts
 from ..storage.database import Database
-from ..util import atomic_json, canonical_bytes, sha256_bytes, sha256_file
+from ..util import atomic_json, canonical_bytes, sha256_bytes, sha256_file, utc_now
 from .pack import pack_session, unpack_session
 from . import DATASET_REPOSITORY, DATASET_REVISION, DATASET_SPLIT, FEATUREBENCH_VERSION
 
@@ -46,7 +46,8 @@ EXPECTED = {
 }
 ALLOWED = set(EXPECTED) | {"experiment_id", "phase", "replications", "task_ids", "session_timeout_seconds",
                            "gateway_host_port", "remove_image_after_use", "known_reference_failures",
-                           "launch_requires", "pack_finished_sessions"}
+                           "launch_requires", "pack_finished_sessions",
+                           "exclude_reference_failures"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -183,22 +184,64 @@ class Campaign:
         atomic_json(self.trusted / "reference.json", evidence, overwrite=True)
         return evidence
 
+    def reference_failure(self, instance: str, result: dict[str, Any]) -> dict[str, Any]:
+        """Why the official gold patch failed, read from the official evaluation output."""
+        attempts = sorted((self.runtime / "gold" / "runs" / "gold" / "eval_outputs" / instance).glob("attempt-*"))
+        record: dict[str, Any] = {"gold_outcome": result.get("outcome"), "gold_error": result.get("error"),
+                                  "failed_tests": {}, "error_lines": []}
+        if attempts and (attempts[-1] / "report.json").is_file():
+            report = json.loads((attempts[-1] / "report.json").read_text(encoding="utf-8")).get(instance, {})
+            status = report.get("tests_status") or {}
+            record["failed_tests"] = {kind: (status.get(kind) or {}).get("failure", [])
+                                      for kind in ("FAIL_TO_PASS", "PASS_TO_PASS")}
+            record["f2p_pass_rate"] = report.get("pass_rate")
+        lines: list[str] = []
+        text = ""
+        for output in sorted(attempts[-1].glob("test_output*.txt")) if attempts else []:
+            content = output.read_text(encoding="utf-8", errors="replace")
+            text += content
+            lines += [line.strip() for line in content.splitlines() if line.startswith("E   ")]
+        record["error_lines"] = sorted(set(lines))[:10]
+        if "leap-second file is expired" in text:
+            record["cause"] = ("astropy leap-second file in the official image is past its expiry date; "
+                               "the repository's pytest settings turn the IERSStaleWarning into an error and "
+                               "block the download of a newer file")
+        else:
+            record["cause"] = "not determined automatically; see error_lines and failed_tests"
+        return record
+
     def prepare(self, rows: list[dict[str, Any]]) -> str:
         evidence_path = self.trusted / "reference.json"
         if not evidence_path.is_file():
             raise RuntimeError("run validate first: the reference gate has no evidence")
         evidence = json.loads(evidence_path.read_text())
-        if evidence["unexpected_failures"] or set(evidence["results"]) != {r["instance_id"] for r in rows}:
+        if set(evidence["results"]) != {r["instance_id"] for r in rows}:
+            raise RuntimeError("reference evidence does not cover exactly the selected tasks")
+        excluded: dict[str, Any] = {}
+        if self.config.get("exclude_reference_failures"):
+            # Only tasks whose official gold patch failed may be left out, every one of them is,
+            # and each keeps its reason; a task cannot be dropped for any other reason here.
+            excluded = {i: self.reference_failure(i, evidence["results"][i]) for i in sorted(evidence["failed"])}
+        elif evidence["unexpected_failures"]:
             raise RuntimeError(f"reference gate failed: {evidence['unexpected_failures']}")
+        kept = [r for r in rows if r["instance_id"] not in excluded]
+        if not kept:
+            raise RuntimeError("no task left after excluding reference failures")
+        exclusion = {"experiment_id": self.experiment_id, "recorded_at": utc_now(),
+                     "reference_sha256": sha256_file(evidence_path), "selected": len(rows),
+                     "kept": len(kept), "excluded": excluded}
+        atomic_json(self.trusted / "excluded.json", exclusion, overwrite=True)
         configuration = {**self.config, "reference_sha256": sha256_file(evidence_path),
                          "codex_template_sha256": sha256_file(TEMPLATE), "model_catalog_sha256": sha256_file(CATALOG),
-                         "task_order": [r["instance_id"] for r in rows]}
+                         "excluded_tasks": {i: r["cause"] for i, r in excluded.items()},
+                         "excluded_sha256": sha256_file(self.trusted / "excluded.json"),
+                         "task_order": [r["instance_id"] for r in kept]}
         tasks = [{"id": r["instance_id"], "benchmark": "featurebench", "subset": DATASET_SPLIT, "split": "lv1",
                   "prompt_sha256": sha256_bytes(r["problem_statement"].encode("utf-8")),
-                  "metadata": {"image_name": r["image_name"], "repo": r["repo"]}} for r in rows]
+                  "metadata": {"image_name": r["image_name"], "repo": r["repo"]}} for r in kept]
         return self.database.create_experiment(
             self.experiment_id, self.config["phase"], configuration, tasks, self.config["replications"],
-            DATASET_REVISION, dataset_checksum(rows), 0, PROTOCOL_VERSION)
+            DATASET_REVISION, dataset_checksum(kept), 0, PROTOCOL_VERSION)
 
     def _slot_image(self, slot: dict[str, Any]) -> str:
         row = self.database.query("SELECT metadata_json FROM tasks WHERE id=?", (slot["task_id"],))[0]

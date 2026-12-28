@@ -218,6 +218,32 @@ class Slots(unittest.TestCase):
         removed = [c.args[0][2] for c in run.call_args_list if c.args[0][:2] == ["docker", "rmi"]]
         self.assertEqual(removed, ["img-a", "img-b"])
 
+    def test_reference_failures_are_excluded_with_their_reason(self):
+        rows = [row(self.instance), row("astropy__x.lv1")]
+        atomic_json(self.campaign.trusted / "reference.json",
+                    {"results": {self.instance: {"outcome": "pass", "error": None},
+                                 "astropy__x.lv1": {"outcome": "fail", "error": None}},
+                     "failed": ["astropy__x.lv1"], "unexpected_failures": ["astropy__x.lv1"]})
+        with self.assertRaises(RuntimeError):
+            self.campaign.prepare(rows)
+        attempt = self.campaign.runtime / "gold" / "runs" / "gold" / "eval_outputs" / "astropy__x.lv1" / "attempt-1"
+        attempt.mkdir(parents=True)
+        (attempt / "report.json").write_text(json.dumps({"astropy__x.lv1": {"resolved": False, "pass_rate": 1.0,
+            "tests_status": {"FAIL_TO_PASS": {"success": ["a"], "failure": []},
+                             "PASS_TO_PASS": {"success": [], "failure": ["t::old"]}}}}))
+        (attempt / "test_output_p2p_1.txt").write_text(
+            "E   astropy.utils.iers.iers.IERSStaleWarning: leap-second file is expired.\n")
+        self.campaign.config["exclude_reference_failures"] = True
+        self.campaign.prepare(rows)
+        tasks = [r["id"] for r in self.campaign.database.query("SELECT id FROM tasks")]
+        self.assertEqual(tasks, [self.instance])
+        excluded = json.loads((self.campaign.trusted / "excluded.json").read_text())
+        self.assertEqual((excluded["selected"], excluded["kept"]), (2, 1))
+        record = excluded["excluded"]["astropy__x.lv1"]
+        self.assertIn("leap-second", record["cause"])
+        self.assertEqual(record["failed_tests"]["PASS_TO_PASS"], ["t::old"])
+        self.assertTrue(record["error_lines"][0].startswith("E   astropy"))
+
 
 if __name__ == "__main__":
     unittest.main()

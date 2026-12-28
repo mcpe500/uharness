@@ -1,0 +1,182 @@
+"""FeatureBench wiring with synthetic fixtures only: no FeatureBench, Docker, provider or dataset."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from uharness.config import Settings
+from uharness.featurebench import CODEX_HOME, DATASET_REVISION, campaign, codex
+from uharness.util import atomic_json
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATE = (ROOT / "configs/codex/config.toml.template").read_text(encoding="utf-8")
+PILOT = ROOT / "configs/experiments/featurebench-pilot-v001.yaml"
+MAIN = ROOT / "configs/experiments/featurebench-baseline-r4.yaml"
+
+
+def row(instance, image="libercoders/img-a"):
+    return {"instance_id": instance, "image_name": image, "repo": "o/r", "problem_statement": f"build {instance}",
+            "patch": "", "test_patch": "", "FAIL_TO_PASS": [], "PASS_TO_PASS": [], "base_commit": "c",
+            "repo_settings": "{}"}
+
+
+class CodexConfig(unittest.TestCase):
+    def test_only_gateway_and_catalog_change(self):
+        config = codex.render_config(TEMPLATE, "http://172.17.0.1:18080/v1")
+        self.assertIn('base_url = "http://172.17.0.1:18080/v1"', config)
+        self.assertIn(f'model_catalog_json = "{CODEX_HOME}/models.json"', config)
+        self.assertIn('sandbox_mode = "danger-full-access"', config)
+        for setting in ('model_reasoning_effort = "max"', 'web_search = "disabled"', "request_max_retries = 0",
+                        "stream_max_retries = 0", 'env_key = "UHARNESS_INTERNAL_TOKEN"'):
+            self.assertIn(setting, config)
+        changed = [(a, b) for a, b in zip(TEMPLATE.splitlines(), config.splitlines()) if a != b]
+        self.assertEqual(len(changed), 3)
+
+    def test_template_without_gateway_line_is_refused(self):
+        with self.assertRaises(RuntimeError):
+            codex.render_config(TEMPLATE.replace("gateway:8080", "elsewhere:1"), "http://x/v1")
+
+    def test_setup_lines_and_command(self):
+        lines = codex.setup_lines("a = 1", "{}", "tok'en", "session_1")
+        self.assertIn("export UHARNESS_INTERNAL_TOKEN='tok'\"'\"'en'", lines)
+        self.assertIn(f"export CODEX_HOME={CODEX_HOME}", lines)
+        with self.assertRaises(RuntimeError):
+            codex.setup_lines("UHARNESS_CODEX_CONFIG", "{}", "t", "s")
+        command = codex.run_command("do it's thing")
+        self.assertIn("-c 'web_search=\"disabled\"'", command)
+        self.assertIn("--sandbox danger-full-access", command)
+        self.assertIn("| tee /agent-logs/codex_events.jsonl", command)
+        self.assertIn("-- 'do it'\"'\"'s thing'", command)
+
+
+class Configuration(unittest.TestCase):
+    def test_shipped_configs_validate(self):
+        pilot = campaign.load_config(PILOT)
+        main = campaign.load_config(MAIN)
+        self.assertEqual((pilot["replications"], len(pilot["task_ids"])), (1, 1))
+        self.assertEqual((main["replications"], main.get("task_ids")), (4, None))
+        self.assertEqual(main["dataset_revision"], DATASET_REVISION)
+
+    def test_protocol_mismatch_and_unknown_keys_are_refused(self):
+        base = yaml.safe_load(MAIN.read_text())
+        with tempfile.TemporaryDirectory() as temp:
+            for change in ({"provider_request_retries": 3}, {"web_search": "live"}, {"surprise": 1},
+                           {"launch_requires": {"reference_solution_gate": False, "provider_policy_approval": True}}):
+                path = Path(temp) / "c.yaml"
+                path.write_text(yaml.safe_dump({**base, **change}))
+                with self.assertRaises(RuntimeError, msg=str(change)):
+                    campaign.load_config(path)
+
+    def test_selection(self):
+        rows = [row("b.lv1", "img-2"), row("a.lv1", "img-2"), row("c.lv1", "img-1"), row("d.lv2")]
+        selected = campaign.select_rows(rows, {})
+        self.assertEqual([r["instance_id"] for r in selected], ["c.lv1", "a.lv1", "b.lv1"])
+        self.assertEqual([r["instance_id"] for r in campaign.select_rows(rows, {"task_ids": ["b.lv1"]})], ["b.lv1"])
+        for bad in ({"task_ids": ["d.lv2"]}, {"task_ids": ["a.lv1", "a.lv1"]},
+                    {"task_ids": ["a.lv1"], "known_reference_failures": {"b.lv1": "x"}}):
+            with self.assertRaises(RuntimeError):
+                campaign.select_rows(rows, bad)
+
+
+class Outcomes(unittest.TestCase):
+    def test_termination(self):
+        self.assertEqual(campaign.termination(None, {}), "infer_output_missing")
+        self.assertEqual(campaign.termination({"model_patch": "diff", "success": True}, {}), "codex_exit")
+        self.assertEqual(campaign.termination({"model_patch": "", "success": True}, {}), "solution_missing")
+        self.assertEqual(campaign.termination({"model_patch": "", "success": False, "error": "[TIMEOUT after 3600 seconds]"}, {}),
+                         "session_timeout")
+        self.assertEqual(campaign.termination({"model_patch": "", "success": False}, {"status": "transport_error"}),
+                         "transport_error")
+        self.assertEqual(campaign.termination({"model_patch": "", "success": False}, {"finish_reason": "max_output_tokens"}),
+                         "output_budget_exhausted")
+        self.assertEqual(campaign.termination({"model_patch": "", "success": False}, {}), "codex_exit_nonzero")
+
+    def test_report_outcome(self):
+        self.assertEqual(campaign.report_outcome({"t": {"resolved": True}}, "t"), ("pass", None))
+        self.assertEqual(campaign.report_outcome({"t": {"resolved": False}}, "t"), ("fail", None))
+        self.assertEqual(campaign.report_outcome({"t": {"resolved": False, "error": "boom"}}, "t"), ("not_evaluated", "boom"))
+        self.assertEqual(campaign.report_outcome({}, "t")[0], "not_evaluated")
+
+
+class Slots(unittest.TestCase):
+    """prepare and run against a fake fb that writes the files the official harness writes."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.data = Path(temp.name)
+        self.settings = Settings(data_dir=self.data, min_free_disk_gib=0)
+        config = campaign.load_config(PILOT)
+        self.instance = config["task_ids"][0]
+        self.campaign = campaign.Campaign(self.settings, {**config, "replications": 2})
+        self.rows = [row(self.instance)]
+        self.tokens = []
+
+    def fake_run(self, patch_text, resolved, calls):
+        def run(command, **kwargs):
+            if "infer_entry" in " ".join(map(str, command)):
+                session = kwargs["env"]["UHARNESS_SESSION_ID"]
+                token = kwargs["env"]["UHARNESS_INTERNAL_TOKEN"]
+                self.tokens.append(token)
+                self.assertTrue(kwargs["env"]["UHARNESS_FB_CODEX_TEMPLATE"].endswith("config.toml.template"))
+                output = Path(command[command.index("--output-dir") + 1]) / "2026-12-28__00-00-00"
+                attempt = output / "run_outputs" / self.instance / "attempt-1"
+                attempt.mkdir(parents=True)
+                (attempt / "run.log").write_text(f"export UHARNESS_INTERNAL_TOKEN={token}\n")
+                (output / "output.jsonl").write_text(json.dumps(
+                    {"instance_id": self.instance, "model_patch": patch_text, "success": True}) + "\n")
+                for _ in range(calls):
+                    request = self.campaign.database.create_request(session, "requests/x/inbound.json")
+                    call = self.campaign.database.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
+                    self.campaign.database.update_model_call(call, status="completed", input_tokens=10, output_tokens=2)
+            else:
+                predictions = Path(command[command.index("-p") + 1])
+                report = predictions.parent / "eval_outputs" / self.instance / "attempt-1"
+                report.mkdir(parents=True)
+                (report / "report.json").write_text(json.dumps({self.instance: {"resolved": resolved}}))
+            return subprocess.CompletedProcess(command, 0)
+        return run
+
+    def prepare(self):
+        atomic_json(self.campaign.trusted / "reference.json",
+                    {"results": {self.instance: {"outcome": "pass"}}, "unexpected_failures": []})
+        self.campaign.prepare(self.rows)
+
+    def test_prepare_requires_reference_evidence(self):
+        with self.assertRaises(RuntimeError):
+            self.campaign.prepare(self.rows)
+        atomic_json(self.campaign.trusted / "reference.json",
+                    {"results": {self.instance: {"outcome": "fail"}}, "unexpected_failures": [self.instance]})
+        with self.assertRaises(RuntimeError):
+            self.campaign.prepare(self.rows)
+
+    def test_patch_is_graded_and_token_never_stored(self):
+        self.prepare()
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.fake_run("diff --git a b", True, 2)):
+            result = self.campaign.run()
+        summary = result["summary"]
+        self.assertEqual((summary["pass"], summary["slots"]), (2, {"completed": 2}))
+        self.assertEqual(summary["usage"]["calls"], 4)
+        stored = b"".join(p.read_bytes() for p in (self.data / "artifacts").rglob("*") if p.is_file())
+        self.assertEqual(len(self.tokens), 2)
+        self.assertIn(b"[REDACTED]", stored)
+        for token in self.tokens:
+            self.assertNotIn(token.encode(), stored)
+            self.assertNotIn(token.encode(), (self.data / "uharness.sqlite").read_bytes())
+
+    def test_empty_patch_is_a_no_solution_and_not_graded(self):
+        self.prepare()
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.fake_run("", True, 1)) as run:
+            result = self.campaign.run()
+        self.assertEqual(result["summary"]["no_solution"], 2)
+        self.assertTrue(all("infer_entry" in " ".join(map(str, c.args[0])) for c in run.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()

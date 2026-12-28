@@ -38,6 +38,10 @@ services:
         target: zai_api_key
     volumes:
       - ${HOST_DATA_DIR}:/srv/data
+    # Loopback only: the official FeatureBench proxy on this host forwards each task
+    # container's model calls here. Every call still needs its session token.
+    ports:
+      - 127.0.0.1:${GATEWAY_HOST_PORT:-18080}:8080
     networks:
       agent-internal:
         aliases:

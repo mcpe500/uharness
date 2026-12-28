@@ -1,0 +1,35 @@
+# FeatureBench baseline: the official fast split (100 Level 1 tasks) x 4 replications,
+# run and graded by the official FeatureBench 0.3.0 harness. Codex uses the same
+# configuration as the BigCodeBench baseline; its model calls go through the gateway.
+# Tasks are ordered by image, and each image is removed once its tasks are done, so
+# the VPS holds one task image at a time.
+schema_version: uharness.experiment.v1
+experiment_id: featurebench-baseline-r4-v001
+phase: main
+benchmark: featurebench
+harness: featurebench-official
+featurebench_version: 0.3.0
+dataset_repository: LiberCoders/FeatureBench
+dataset_revision: 6ed8be1152d3a159317122141dcbdfcfa911ba34
+dataset_split: fast
+level: 1
+replications: 4
+concurrency: 1
+mode: baseline
+provider: zai
+model: glm-5.3-flash
+codex_version: 0.175.0
+reasoning_effort: max
+reasoning_summary: none
+provider_request_retries: 0
+provider_stream_retries: 0
+web_search: disabled
+additional_compression: false
+local_slm: false
+intelligent_routing: false
+session_timeout_seconds: 3600
+gateway_host_port: 18080
+remove_image_after_use: true
+launch_requires:
+  reference_solution_gate: true
+  provider_policy_approval: true

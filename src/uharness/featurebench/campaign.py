@@ -1,0 +1,313 @@
+"""FeatureBench slots: one official `fb infer` and one official `fb eval` per session.
+
+Run with the Python that has `featurebench` installed, so `fb` and the dataset loader are
+available; the storage code it shares with the BigCodeBench runner uses only the standard
+library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .. import PROTOCOL_VERSION
+from ..config import Settings
+from ..disk import ensure_free_disk
+from ..security import Redactor
+from ..storage.artifacts import SessionArtifacts
+from ..storage.database import Database
+from ..util import atomic_json, canonical_bytes, sha256_bytes, sha256_file
+from . import DATASET_REPOSITORY, DATASET_REVISION, DATASET_SPLIT, FEATUREBENCH_VERSION
+
+ROOT = Path(__file__).resolve().parents[3]
+TEMPLATE = ROOT / "configs/codex/config.toml.template"
+CATALOG = ROOT / "configs/codex/models.json"
+FAILED_CALL_STATES = {"stream_interrupted", "provider_error", "transport_error", "client_disconnected",
+                      "response_failed", "response_incomplete"}
+EXPECTED = {
+    "schema_version": "uharness.experiment.v1", "benchmark": "featurebench", "harness": "featurebench-official",
+    "featurebench_version": FEATUREBENCH_VERSION, "dataset_repository": DATASET_REPOSITORY,
+    "dataset_revision": DATASET_REVISION, "dataset_split": DATASET_SPLIT, "level": 1, "mode": "baseline",
+    "concurrency": 1, "provider": "zai", "model": "glm-5.3-flash", "codex_version": "0.175.0",
+    "reasoning_effort": "max", "reasoning_summary": "none", "provider_request_retries": 0,
+    "provider_stream_retries": 0, "web_search": "disabled", "additional_compression": False,
+    "local_slm": False, "intelligent_routing": False,
+}
+ALLOWED = set(EXPECTED) | {"experiment_id", "phase", "replications", "task_ids", "session_timeout_seconds",
+                           "gateway_host_port", "remove_image_after_use", "known_reference_failures",
+                           "launch_requires"}
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    with path.open(encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    if not isinstance(config, dict) or set(config) - ALLOWED:
+        raise RuntimeError(f"unsupported FeatureBench configuration keys: {sorted(set(config or {}) - ALLOWED)}")
+    for key, value in EXPECTED.items():
+        if canonical_bytes(config.get(key)) != canonical_bytes(value):
+            raise RuntimeError(f"protocol mismatch: {key}")
+    if config.get("phase") not in {"pilot", "main"}:
+        raise RuntimeError("phase must be pilot or main")
+    count = config.get("replications")
+    if type(count) is not int or count < 1:
+        raise RuntimeError("replications must be a positive integer")
+    gates = config.get("launch_requires", {})
+    if gates != {"reference_solution_gate": True, "provider_policy_approval": True}:
+        raise RuntimeError("required launch gates cannot be disabled")
+    known = config.get("known_reference_failures", {})
+    if not isinstance(known, dict) or any(not isinstance(v, str) or not v.strip() for v in known.values()):
+        raise RuntimeError("known_reference_failures must map task IDs to reasons")
+    return config
+
+
+def fb_binary() -> Path:
+    path = Path(sys.executable).with_name("fb")
+    if not path.is_file():
+        raise RuntimeError(f"fb not found next to {sys.executable}; run with the FeatureBench Python")
+    return path
+
+
+def select_rows(rows: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
+    """The fast split, optionally narrowed to listed IDs, ordered so tasks sharing an image run together."""
+    rows = [r for r in rows if r["instance_id"].endswith(".lv1")]
+    wanted = config.get("task_ids")
+    if wanted is not None:
+        by_id = {r["instance_id"]: r for r in rows}
+        missing = [i for i in wanted if i not in by_id]
+        if missing or len(set(wanted)) != len(wanted):
+            raise RuntimeError(f"task_ids must be distinct Level 1 tasks of the split: {missing}")
+        rows = [by_id[i] for i in wanted]
+    known = set(config.get("known_reference_failures", {}))
+    if known - {r["instance_id"] for r in rows}:
+        raise RuntimeError("known_reference_failures must name selected tasks")
+    return sorted(rows, key=lambda r: (r["image_name"], r["instance_id"]))
+
+
+def dataset_checksum(rows: list[dict[str, Any]]) -> str:
+    return sha256_bytes(canonical_bytes([{k: r[k] for k in sorted(r)} for r in rows]))
+
+
+def load_rows() -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    return [dict(r) for r in load_dataset(DATASET_REPOSITORY, split=DATASET_SPLIT, revision=DATASET_REVISION)]
+
+
+def termination(result: dict[str, Any] | None, last_call: dict[str, Any]) -> str:
+    """Name why a session ended, in the BigCodeBench runner's vocabulary."""
+    if result is None:
+        return "infer_output_missing"
+    if (result.get("model_patch") or "").strip():
+        return "codex_exit" if result.get("success") else "codex_exit_with_patch"
+    error = str(result.get("error") or "")
+    if "TIMEOUT" in error.upper():
+        return "session_timeout"
+    if last_call.get("finish_reason") == "max_output_tokens":
+        return "output_budget_exhausted"
+    if last_call.get("status") in FAILED_CALL_STATES:
+        return last_call["status"]
+    return "solution_missing" if result.get("success") else "codex_exit_nonzero"
+
+
+def report_outcome(report: dict[str, Any], instance_id: str) -> tuple[str, str | None]:
+    """Pass or fail from an official per-instance report.json; an error report is an infrastructure error."""
+    entry = report.get(instance_id)
+    if not isinstance(entry, dict):
+        return "not_evaluated", "report has no entry for the task"
+    if entry.get("error"):
+        return "not_evaluated", str(entry["error"])[:2000]
+    return ("pass" if entry.get("resolved") is True else "fail"), None
+
+
+def _single(paths: list[Path], what: str) -> Path:
+    if len(paths) != 1:
+        raise RuntimeError(f"expected one {what}, found {len(paths)}")
+    return paths[0]
+
+
+class Campaign:
+    def __init__(self, settings: Settings, config: dict[str, Any]) -> None:
+        self.settings = settings
+        self.config = config
+        self.database = Database(settings.data_dir / "uharness.sqlite", settings.source_id)
+        self.experiment_id = config["experiment_id"]
+        self.port = int(config.get("gateway_host_port", 18080))
+        self.trusted = settings.data_dir / "trusted" / "featurebench" / self.experiment_id
+        self.runtime = settings.data_dir / "runtime" / "featurebench" / self.experiment_id
+
+    # Reference gate: the official gold patches must pass on this machine before any paid session.
+    def validate(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        work = self.runtime / "gold"
+        work.mkdir(parents=True, exist_ok=True)
+        results = {}
+        for row in rows:
+            instance = row["instance_id"]
+            ensure_free_disk(self.settings.data_dir, self.settings.min_free_disk_gib)
+            subprocess.run([str(fb_binary()), "eval", "-p", "gold", "--dataset", DATASET_REPOSITORY,
+                            "--data-version", DATASET_REVISION, "--split", DATASET_SPLIT, "--task-id", instance,
+                            "--n-concurrent", "1"], cwd=work, check=False)
+            reports = list((work / "runs" / "gold" / "eval_outputs" / instance).glob("attempt-*/report.json"))
+            outcome, error = (report_outcome(json.loads(_single(reports, "gold report").read_text()), instance)
+                              if len(reports) == 1 else ("not_evaluated", f"{len(reports)} gold reports"))
+            results[instance] = {"outcome": outcome, "error": error}
+        known = set(self.config.get("known_reference_failures", {}))
+        failed = sorted(i for i, r in results.items() if r["outcome"] != "pass")
+        evidence = {"experiment_id": self.experiment_id, "dataset_revision": DATASET_REVISION,
+                    "featurebench_version": FEATUREBENCH_VERSION, "results": results,
+                    "failed": failed, "unexpected_failures": sorted(set(failed) - known)}
+        self.trusted.mkdir(parents=True, exist_ok=True)
+        atomic_json(self.trusted / "reference.json", evidence, overwrite=True)
+        return evidence
+
+    def prepare(self, rows: list[dict[str, Any]]) -> str:
+        evidence_path = self.trusted / "reference.json"
+        if not evidence_path.is_file():
+            raise RuntimeError("run validate first: the reference gate has no evidence")
+        evidence = json.loads(evidence_path.read_text())
+        if evidence["unexpected_failures"] or set(evidence["results"]) != {r["instance_id"] for r in rows}:
+            raise RuntimeError(f"reference gate failed: {evidence['unexpected_failures']}")
+        configuration = {**self.config, "reference_sha256": sha256_file(evidence_path),
+                         "codex_template_sha256": sha256_file(TEMPLATE), "model_catalog_sha256": sha256_file(CATALOG),
+                         "task_order": [r["instance_id"] for r in rows]}
+        tasks = [{"id": r["instance_id"], "benchmark": "featurebench", "subset": DATASET_SPLIT, "split": "lv1",
+                  "prompt_sha256": sha256_bytes(r["problem_statement"].encode("utf-8")),
+                  "metadata": {"image_name": r["image_name"], "repo": r["repo"]}} for r in rows]
+        return self.database.create_experiment(
+            self.experiment_id, self.config["phase"], configuration, tasks, self.config["replications"],
+            DATASET_REVISION, dataset_checksum(rows), 0, PROTOCOL_VERSION)
+
+    def _slot_image(self, slot: dict[str, Any]) -> str:
+        row = self.database.query("SELECT metadata_json FROM tasks WHERE id=?", (slot["task_id"],))[0]
+        return json.loads(row["metadata_json"])["image_name"]
+
+    def run(self) -> dict[str, Any]:
+        if self.database.experiment(self.experiment_id) is None:
+            raise RuntimeError("run prepare first")
+        self.database.reconcile_stale(self.experiment_id)
+        sessions = 0
+        while (slot := self.database.next_slot(self.experiment_id)) is not None:
+            if (self.settings.data_dir / "stop" / self.experiment_id).exists():
+                return {"status": "stopped", "sessions": sessions}
+            ensure_free_disk(self.settings.data_dir, self.settings.min_free_disk_gib)
+            image = self._slot_image(slot)
+            self.run_slot(slot)
+            sessions += 1
+            following = self.database.next_slot(self.experiment_id)
+            if self.config.get("remove_image_after_use") and (following is None or self._slot_image(following) != image):
+                subprocess.run(["docker", "rmi", image], check=False)
+        return {"status": "finished", "sessions": sessions, "summary": self.database.experiment_summary(self.experiment_id)}
+
+    def run_slot(self, slot: dict[str, Any]) -> dict[str, Any]:
+        token = secrets.token_urlsafe(48)
+        session = self.database.start_session(slot["id"], token_hash=sha256_bytes(token.encode("utf-8")),
+                                              metadata={"harness": "featurebench-official",
+                                                        "featurebench_version": FEATUREBENCH_VERSION})
+        session_id, instance = session["id"], slot["task_id"]
+        artifacts = SessionArtifacts(self.settings.data_dir / "artifacts", self.experiment_id, session_id, 0)
+        redactor = Redactor([token])
+        work = self.runtime / "sessions" / session_id
+        work.mkdir(parents=True)
+        env = {**os.environ, "UHARNESS_INTERNAL_TOKEN": token, "UHARNESS_SESSION_ID": session_id,
+               "UHARNESS_FB_CODEX_TEMPLATE": str(TEMPLATE), "UHARNESS_FB_MODEL_CATALOG": str(CATALOG),
+               "UHARNESS_FB_GATEWAY_PORT": str(self.port), "UHARNESS_FB_CODEX_VERSION": self.config["codex_version"],
+               "PYTHONPATH": str(ROOT / "src")}
+        timeout = int(self.config.get("session_timeout_seconds", 3600))
+        command = [sys.executable, "-m", "uharness.featurebench.infer_entry", "--agent", "codex",
+                   "--model", self.config["model"], "--base-url", f"http://127.0.0.1:{self.port}/v1",
+                   "--api-key", "unused-the-gateway-uses-the-session-token", "--version", self.config["codex_version"],
+                   "--dataset", DATASET_REPOSITORY, "--data-version", DATASET_REVISION, "--split", DATASET_SPLIT,
+                   "--task-id", instance, "--n-attempts", "1", "--n-concurrent", "1",
+                   "--output-dir", str(work / "infer"), "--timeout", str(timeout)]
+        artifacts.write_json("featurebench-command.json", {"command": command[1:], "featurebench_version": FEATUREBENCH_VERSION})
+        started = time.monotonic()
+        with (work / "infer-stdout.log").open("wb") as out, (work / "infer-stderr.log").open("wb") as err:
+            process = subprocess.run(command, env=env, cwd=work, stdout=out, stderr=err, timeout=timeout + 1800)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        outputs = list((work / "infer").glob("*/output.jsonl"))
+        result = None
+        if len(outputs) == 1:
+            lines = [json.loads(line) for line in outputs[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+            result = lines[-1] if lines else None
+        for path in sorted(work.rglob("*")):
+            if path.is_file() and path.suffix in {".log", ".jsonl", ".json", ".diff", ".txt"} and path.stat().st_size < 64 * 1024 * 1024:
+                artifacts.write_text(f"featurebench/{path.relative_to(work).as_posix()}",
+                                     redactor.text(path.read_text(encoding="utf-8", errors="replace")))
+            elif path.is_file() and path.name == "codex-home.tgz":
+                artifacts.write_bytes(f"featurebench/{path.relative_to(work).as_posix()}", path.read_bytes(), "application/gzip")
+        calls = self.database.query(
+            """SELECT m.status,m.finish_reason,m.usage_status FROM model_calls m
+               JOIN requests r ON r.id=m.request_id WHERE r.session_id=? ORDER BY r.sequence""", (session_id,))
+        reason = termination(result, calls[-1] if calls else {})
+        telemetry_failed = self.database.session(session_id)["telemetry_status"] == "failed"
+        patch = (result or {}).get("model_patch") or ""
+        details = {"fb_infer_return_code": process.returncode, "fb_success": (result or {}).get("success"),
+                   "fb_error": redactor.text(str((result or {}).get("error") or ""))[:2000],
+                   "model_calls": len(calls), "patch_sha256": sha256_bytes(patch.encode("utf-8")) if patch else None}
+        if telemetry_failed:
+            state, reason = "telemetry_failed", "telemetry_persistence_failure"
+        else:
+            state = "completed" if patch.strip() else "failed"
+        artifacts.write_json("metadata.json", {**details, "state": state, "termination": reason})
+        self.database.finish_session(session_id, state, reason, "incomplete" if telemetry_failed else "complete",
+                                     duration_ms=duration_ms,
+                                     slot_state="completed" if reason == "solution_missing" else None, metadata=details)
+        evaluation = None
+        if state == "completed":
+            evaluation = self.evaluate(session_id, instance, outputs[0], patch, artifacts)
+        artifacts.finalize({"session_id": session_id, "state": state, "termination": reason, **details,
+                            "evaluation": evaluation})
+        return {"session_id": session_id, "state": state, "termination": reason, "evaluation": evaluation}
+
+    def evaluate(self, session_id: str, instance: str, predictions: Path, patch: str,
+                 artifacts: SessionArtifacts) -> dict[str, Any]:
+        subprocess.run([str(fb_binary()), "eval", "-p", str(predictions), "--dataset", DATASET_REPOSITORY,
+                        "--data-version", DATASET_REVISION, "--split", DATASET_SPLIT, "--task-id", instance,
+                        "--n-concurrent", "1"], cwd=predictions.parent, check=False)
+        reports = list((predictions.parent / "eval_outputs" / instance).glob("attempt-*/report.json"))
+        if len(reports) == 1:
+            report = json.loads(reports[0].read_text(encoding="utf-8"))
+            outcome, error = report_outcome(report, instance)
+            for path in sorted(reports[0].parent.iterdir()):
+                if path.is_file() and path.stat().st_size < 64 * 1024 * 1024:
+                    artifacts.write_text(f"evaluation/{path.name}", path.read_text(encoding="utf-8", errors="replace"))
+        else:
+            report, outcome, error = {}, "not_evaluated", f"{len(reports)} evaluation reports"
+        self.database.record_evaluation(
+            session_id, 0, f"featurebench-{FEATUREBENCH_VERSION}", sha256_bytes(patch.encode("utf-8")), outcome,
+            {"report": report, "known_reference_failure": instance in self.config.get("known_reference_failures", {})},
+            "evaluation/report.json" if len(reports) == 1 else None, infrastructure_error=error)
+        return {"outcome": outcome, "infrastructure_error": error}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m uharness.featurebench")
+    parser.add_argument("command", choices=["validate", "prepare", "run", "status"])
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    settings = Settings.from_env()
+    campaign = Campaign(settings, config)
+    if args.command == "status":
+        output: Any = campaign.database.experiment_summary(campaign.experiment_id)
+    else:
+        if args.command == "run":
+            output = campaign.run()
+        else:
+            rows = select_rows(load_rows(), config)
+            output = campaign.validate(rows) if args.command == "validate" else {"configuration_hash": campaign.prepare(rows)}
+    print(json.dumps(output, indent=2, sort_keys=True, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

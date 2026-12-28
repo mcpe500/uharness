@@ -252,7 +252,13 @@ configuration and records every model call through the gateway.
      `trusted/featurebench/<experiment>/reference.json`. `prepare` refuses any unlisted failure.
    - `prepare`: creates the experiment and its slots, ordered by task image.
    - `run`: one `fb infer` and one `fb eval` per slot; resumable; stops at `data/stop/<experiment>`.
-     With `remove_image_after_use: true` an image is removed once its last slot is done.
+     With `remove_image_after_use: true` an image is removed once its last slot is done
+     (`validate` does the same). With `pack_finished_sessions: true` each finished session's
+     artifacts and working directory become `artifacts/experiments/<experiment>/packed/<session>.tar.zst`
+     plus `<session>.json`, the size and SHA-256 of every file; the archive is read back and
+     compared with that list before the originals are removed.
+   - `pack`: pack any finished session left unpacked. `unpack --session <id>`: restore one session
+     in place and check every file again; restore sessions before `publish`.
    - `status`: the experiment summary.
 5. Start with `configs/experiments/featurebench-pilot-v001.yaml` (one task, one session). It is a
    paid session: run it only with approval.

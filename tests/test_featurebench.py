@@ -116,7 +116,7 @@ class Slots(unittest.TestCase):
         self.rows = [row(self.instance)]
         self.tokens = []
 
-    def fake_run(self, patch_text, resolved, calls):
+    def fake_run(self, patch_text, resolved, calls, success=True):
         def run(command, **kwargs):
             if "infer_entry" in " ".join(map(str, command)):
                 session = kwargs["env"]["UHARNESS_SESSION_ID"]
@@ -128,7 +128,7 @@ class Slots(unittest.TestCase):
                 attempt.mkdir(parents=True)
                 (attempt / "run.log").write_text(f"export UHARNESS_INTERNAL_TOKEN={token}\n")
                 (output / "output.jsonl").write_text(json.dumps(
-                    {"instance_id": self.instance, "model_patch": patch_text, "success": True}) + "\n")
+                    {"instance_id": self.instance, "model_patch": patch_text, "success": success}) + "\n")
                 for _ in range(calls):
                     request = self.campaign.database.create_request(session, "requests/x/inbound.json")
                     call = self.campaign.database.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
@@ -168,6 +168,14 @@ class Slots(unittest.TestCase):
         for token in self.tokens:
             self.assertNotIn(token.encode(), stored)
             self.assertNotIn(token.encode(), (self.data / "uharness.sqlite").read_bytes())
+
+    def test_failed_infer_with_patch_is_a_fail_without_grading(self):
+        self.prepare()
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.fake_run("diff", True, 1, False)) as run:
+            result = self.campaign.run()
+        self.assertEqual((result["summary"]["fail"], result["summary"]["pass"]), (2, 0))
+        self.assertTrue(all("infer_entry" in " ".join(map(str, c.args[0])) for c in run.call_args_list))
 
     def test_empty_patch_is_a_no_solution_and_not_graded(self):
         self.prepare()

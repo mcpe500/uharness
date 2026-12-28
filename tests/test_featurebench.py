@@ -9,7 +9,7 @@ from unittest.mock import patch
 import yaml
 
 from uharness.config import Settings
-from uharness.featurebench import CODEX_HOME, DATASET_REVISION, campaign, codex
+from uharness.featurebench import CODEX_HOME, DATASET_REVISION, campaign, codex, pack
 from uharness.util import atomic_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -186,6 +186,37 @@ class Slots(unittest.TestCase):
             result = self.campaign.run()
         self.assertEqual(result["summary"]["no_solution"], 2)
         self.assertTrue(all("infer_entry" in " ".join(map(str, c.args[0])) for c in run.call_args_list))
+
+    def test_finished_sessions_are_packed_without_losing_a_byte(self):
+        self.prepare()
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.fake_run("diff --git a b", True, 2)):
+            self.campaign.run()
+        sessions = self.data / "artifacts" / "experiments" / self.campaign.experiment_id / "sessions"
+        ids = sorted(p.name for p in sessions.iterdir())
+        before = {sid: pack._listing(self.data, [sessions / sid, self.campaign.runtime / "sessions" / sid])
+                  for sid in ids}
+        self.campaign.config["pack_finished_sessions"] = True
+        records = self.campaign.pack_finished()
+        self.assertEqual(sorted(r["session_id"] for r in records), ids)
+        self.assertEqual(list(sessions.iterdir()), [])
+        self.assertEqual(self.campaign.pack_finished(), [])
+        for sid in ids:
+            pack.unpack_session(self.data, self.campaign.experiment_id, sid)
+            after = pack._listing(self.data, [sessions / sid, self.campaign.runtime / "sessions" / sid])
+            self.assertEqual(after, before[sid])
+            self.assertGreater(len(after), 3)
+        with self.assertRaises(FileExistsError):
+            pack.unpack_session(self.data, self.campaign.experiment_id, ids[0])
+
+    def test_validate_removes_each_image_after_its_last_task(self):
+        rows = [row("t1", "img-a"), row("t2", "img-a"), row("t3", "img-b")]
+        self.campaign.config["remove_image_after_use"] = True
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.campaign.validate(rows)
+        removed = [c.args[0][2] for c in run.call_args_list if c.args[0][:2] == ["docker", "rmi"]]
+        self.assertEqual(removed, ["img-a", "img-b"])
 
 
 if __name__ == "__main__":

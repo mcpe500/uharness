@@ -2,7 +2,8 @@
 # run and graded by the official FeatureBench 0.3.0 harness. Codex uses the same
 # configuration as the BigCodeBench baseline; its model calls go through the gateway.
 # Tasks are ordered by image, and each image is removed once its tasks are done, so
-# the VPS holds one task image at a time.
+# the VPS holds one task image at a time. Each finished session is packed into one
+# tar.zst, checked file by file against the originals before they are removed.
 schema_version: uharness.experiment.v1
 experiment_id: featurebench-baseline-r4-v001
 phase: main
@@ -30,6 +31,7 @@ intelligent_routing: false
 session_timeout_seconds: 3600
 gateway_host_port: 18080
 remove_image_after_use: true
+pack_finished_sessions: true
 launch_requires:
   reference_solution_gate: true
   provider_policy_approval: true

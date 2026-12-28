@@ -27,6 +27,7 @@ from ..security import Redactor
 from ..storage.artifacts import SessionArtifacts
 from ..storage.database import Database
 from ..util import atomic_json, canonical_bytes, sha256_bytes, sha256_file
+from .pack import pack_session, unpack_session
 from . import DATASET_REPOSITORY, DATASET_REVISION, DATASET_SPLIT, FEATUREBENCH_VERSION
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,7 +46,7 @@ EXPECTED = {
 }
 ALLOWED = set(EXPECTED) | {"experiment_id", "phase", "replications", "task_ids", "session_timeout_seconds",
                            "gateway_host_port", "remove_image_after_use", "known_reference_failures",
-                           "launch_requires"}
+                           "launch_requires", "pack_finished_sessions"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -160,7 +161,7 @@ class Campaign:
         work = self.runtime / "gold"
         work.mkdir(parents=True, exist_ok=True)
         results = {}
-        for row in rows:
+        for index, row in enumerate(rows):
             instance = row["instance_id"]
             ensure_free_disk(self.settings.data_dir, self.settings.min_free_disk_gib)
             subprocess.run([str(fb_binary()), "eval", "-p", "gold", "--dataset", DATASET_REPOSITORY,
@@ -170,6 +171,9 @@ class Campaign:
             outcome, error = (report_outcome(json.loads(_single(reports, "gold report").read_text()), instance)
                               if len(reports) == 1 else ("not_evaluated", f"{len(reports)} gold reports"))
             results[instance] = {"outcome": outcome, "error": error}
+            following = rows[index + 1]["image_name"] if index + 1 < len(rows) else None
+            if self.config.get("remove_image_after_use") and following != row["image_name"]:
+                subprocess.run(["docker", "rmi", row["image_name"]], check=False)
         known = set(self.config.get("known_reference_failures", {}))
         failed = sorted(i for i, r in results.items() if r["outcome"] != "pass")
         evidence = {"experiment_id": self.experiment_id, "dataset_revision": DATASET_REVISION,
@@ -205,6 +209,7 @@ class Campaign:
             raise RuntimeError("run prepare first")
         self.database.reconcile_stale(self.experiment_id)
         sessions = 0
+        self.pack_finished()
         while (slot := self.database.next_slot(self.experiment_id)) is not None:
             if (self.settings.data_dir / "stop" / self.experiment_id).exists():
                 return {"status": "stopped", "sessions": sessions}
@@ -212,10 +217,29 @@ class Campaign:
             image = self._slot_image(slot)
             self.run_slot(slot)
             sessions += 1
+            self.pack_finished()
             following = self.database.next_slot(self.experiment_id)
             if self.config.get("remove_image_after_use") and (following is None or self._slot_image(following) != image):
                 subprocess.run(["docker", "rmi", image], check=False)
         return {"status": "finished", "sessions": sessions, "summary": self.database.experiment_summary(self.experiment_id)}
+
+    def pack_finished(self) -> list[dict[str, Any]]:
+        """Pack every finished session of this experiment that is not packed yet."""
+        if not self.config.get("pack_finished_sessions"):
+            return []
+        done = []
+        rows = self.database.query(
+            """SELECT s.id FROM sessions s JOIN run_slots r ON r.id=s.slot_id
+               WHERE r.experiment_id=? AND s.state!='running' ORDER BY s.started_at""", (self.experiment_id,))
+        packed = self.settings.data_dir / "artifacts" / "experiments" / self.experiment_id / "packed"
+        for row in rows:
+            if (packed / f"{row['id']}.json").exists():
+                continue
+            record = pack_session(self.settings.data_dir, self.experiment_id, row["id"], self.runtime)
+            if record is not None:
+                print(json.dumps({"packed": record}, sort_keys=True), flush=True)
+                done.append(record)
+        return done
 
     def run_slot(self, slot: dict[str, Any]) -> dict[str, Any]:
         token = secrets.token_urlsafe(48)
@@ -312,14 +336,21 @@ class Campaign:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m uharness.featurebench")
-    parser.add_argument("command", choices=["validate", "prepare", "run", "status"])
+    parser.add_argument("command", choices=["validate", "prepare", "run", "status", "pack", "unpack"])
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--session", help="unpack: the session to restore")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     settings = Settings.from_env()
     campaign = Campaign(settings, config)
     if args.command == "status":
         output: Any = campaign.database.experiment_summary(campaign.experiment_id)
+    elif args.command == "pack":
+        output = campaign.pack_finished()
+    elif args.command == "unpack":
+        if not args.session:
+            parser.error("unpack needs --session")
+        output = unpack_session(settings.data_dir, campaign.experiment_id, args.session)
     else:
         if args.command == "run":
             output = campaign.run()

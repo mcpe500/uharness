@@ -1,0 +1,35 @@
+# Second one-task pilot (v001 stopped before any model call: FeatureBench 0.3.0
+# rejects an absent --force-rerun). One-task pilot of the FeatureBench baseline: proves the official harness, the gateway
+# route and the evaluation end to end before the 100 x 4 run. Not baseline evidence.
+schema_version: uharness.experiment.v1
+experiment_id: featurebench-pilot-v002
+phase: pilot
+benchmark: featurebench
+harness: featurebench-official
+featurebench_version: 0.3.0
+dataset_repository: LiberCoders/FeatureBench
+dataset_revision: 6ed8be1152d3a159317122141dcbdfcfa911ba34
+dataset_split: fast
+level: 1
+task_ids:
+  - pypa__packaging.013f3b03.test_metadata.e00b5801.lv1
+replications: 1
+concurrency: 1
+mode: baseline
+provider: zai
+model: glm-5.3-flash
+codex_version: 0.175.0
+reasoning_effort: max
+reasoning_summary: none
+provider_request_retries: 0
+provider_stream_retries: 0
+web_search: disabled
+additional_compression: false
+local_slm: false
+intelligent_routing: false
+session_timeout_seconds: 3600
+gateway_host_port: 18080
+remove_image_after_use: false
+launch_requires:
+  reference_solution_gate: true
+  provider_policy_approval: true

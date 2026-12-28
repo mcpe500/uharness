@@ -227,6 +227,10 @@ class Campaign:
                    "--api-key", "unused-the-gateway-uses-the-session-token", "--version", self.config["codex_version"],
                    "--dataset", DATASET_REPOSITORY, "--data-version", DATASET_REVISION, "--split", DATASET_SPLIT,
                    "--task-id", instance, "--n-attempts", "1", "--n-concurrent", "1",
+                   # FeatureBench 0.3.0 turns an absent --force-rerun into [] and then rejects
+                   # it ("force_rerun_ids must be a non-empty list"). Each session has a fresh
+                   # output directory, so forcing this one task changes nothing else.
+                   "--force-rerun", instance,
                    "--output-dir", str(work / "infer"), "--timeout", str(timeout)]
         artifacts.write_json("featurebench-command.json", {"command": command[1:], "featurebench_version": FEATUREBENCH_VERSION})
         started = time.monotonic()

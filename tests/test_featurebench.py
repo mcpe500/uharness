@@ -124,6 +124,7 @@ class Slots(unittest.TestCase):
                 self.tokens.append(token)
                 self.assertTrue(kwargs["env"]["UHARNESS_FB_CODEX_TEMPLATE"].endswith("config.toml.template"))
                 self.assertEqual(command[command.index("--force-rerun") + 1], self.instance)
+                self.assertIn('CODEX_VERSION = "0.175.0"', (Path(kwargs["cwd"]) / "config.toml").read_text())
                 output = Path(command[command.index("--output-dir") + 1]) / "2026-12-28__00-00-00"
                 attempt = output / "run_outputs" / self.instance / "attempt-1"
                 attempt.mkdir(parents=True)

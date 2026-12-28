@@ -4,6 +4,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ## Unreleased
 
+- Add the FeatureBench baseline (`python -m uharness.featurebench`). The official FeatureBench 0.3.0 `fb infer` and `fb eval` prepare, run and grade every task; U-Harness replaces only the Codex agent, which installs Codex 0.175.0 the official way, checks the version, and runs with the BigCodeBench Codex configuration (only the gateway address and model-catalog path differ). Every model call goes through the gateway, which compose now also publishes on `127.0.0.1:${GATEWAY_HOST_PORT:-18080}`; calls still need a session token. The official gold patches must pass (`validate`) before `prepare`. Configs: `featurebench-pilot-v001.yaml` (one task) and `featurebench-baseline-r4.yaml` (fast split, 100 tasks x 4).
 - Require full offline reference evidence, an explicit frozen plan and runtime identity checks before scored sessions.
 - Record attempt provenance, terminal response failures, HTTP and stream errors, and incomplete usage independently.
 - Disable web search and derive agent Python package pins from the pinned evaluator's installed metadata.

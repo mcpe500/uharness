@@ -70,6 +70,16 @@ def load_config(path: Path) -> dict[str, Any]:
     return config
 
 
+def infer_config_toml(codex_version: str) -> str:
+    """The minimum config.toml fb infer requires in its working directory.
+
+    The key and base URL come from the command line; the Codex reasoning settings come
+    from the U-Harness Codex config, not from this file.
+    """
+    return (f'[dataset]\nrevision = "{DATASET_REVISION}"\n\n'
+            f'[infer_config.codex]\nCODEX_VERSION = "{codex_version}"\n')
+
+
 def fb_binary() -> Path:
     path = Path(sys.executable).with_name("fb")
     if not path.is_file():
@@ -217,6 +227,7 @@ class Campaign:
         redactor = Redactor([token])
         work = self.runtime / "sessions" / session_id
         work.mkdir(parents=True)
+        (work / "config.toml").write_text(infer_config_toml(self.config["codex_version"]), encoding="utf-8")
         env = {**os.environ, "UHARNESS_INTERNAL_TOKEN": token, "UHARNESS_SESSION_ID": session_id,
                "UHARNESS_FB_CODEX_TEMPLATE": str(TEMPLATE), "UHARNESS_FB_MODEL_CATALOG": str(CATALOG),
                "UHARNESS_FB_GATEWAY_PORT": str(self.port), "UHARNESS_FB_CODEX_VERSION": self.config["codex_version"],

@@ -8,8 +8,10 @@ library.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -35,6 +37,14 @@ TEMPLATE = ROOT / "configs/codex/config.toml.template"
 CATALOG = ROOT / "configs/codex/models.json"
 FAILED_CALL_STATES = {"stream_interrupted", "provider_error", "transport_error", "client_disconnected",
                       "response_failed", "response_incomplete"}
+# Z.ai answers HTTP 429 "Usage limit reached for 5 hour. Your limit will reset at
+# 2026-12-29 13:59:25" when the plan quota is used up; the time is China Standard Time.
+RATE_LIMIT_RESET = re.compile(r"reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+PROVIDER_TIMEZONE = datetime.timezone(datetime.timedelta(hours=8))
+RATE_LIMIT_MARGIN_SECONDS = 120
+RATE_LIMIT_DEFAULT_WAIT_SECONDS = 900
+RATE_LIMIT_MAX_WAIT_SECONDS = 5 * 3600 + 900
+MAX_RATE_LIMITED_ATTEMPTS = 6
 EXPECTED = {
     "schema_version": "uharness.experiment.v1", "benchmark": "featurebench", "harness": "featurebench-official",
     "featurebench_version": FEATUREBENCH_VERSION, "dataset_repository": DATASET_REPOSITORY,
@@ -47,7 +57,7 @@ EXPECTED = {
 ALLOWED = set(EXPECTED) | {"experiment_id", "phase", "replications", "task_ids", "session_timeout_seconds",
                            "gateway_host_port", "remove_image_after_use", "known_reference_failures",
                            "launch_requires", "pack_finished_sessions",
-                           "exclude_reference_failures"}
+                           "exclude_reference_failures", "wait_for_provider_quota"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -258,13 +268,92 @@ class Campaign:
                 return {"status": "stopped", "sessions": sessions}
             ensure_free_disk(self.settings.data_dir, self.settings.min_free_disk_gib)
             image = self._slot_image(slot)
-            self.run_slot(slot)
+            outcome = self.run_slot(slot)
             sessions += 1
+            reset = self.rate_limited(outcome)
             self.pack_finished()
+            if reset is not False and not self.wait_for_quota(reset):
+                return {"status": "stopped", "sessions": sessions}
             following = self.database.next_slot(self.experiment_id)
             if self.config.get("remove_image_after_use") and (following is None or self._slot_image(following) != image):
                 subprocess.run(["docker", "rmi", image], check=False)
         return {"status": "finished", "sessions": sessions, "summary": self.database.experiment_summary(self.experiment_id)}
+
+    def _last_call(self, session_id: str) -> dict[str, Any] | None:
+        rows = self.database.query(
+            """SELECT m.http_status,m.response_ref FROM model_calls m JOIN requests r ON r.id=m.request_id
+               WHERE r.session_id=? ORDER BY r.sequence DESC, m.attempt DESC LIMIT 1""", (session_id,))
+        return rows[0] if rows else None
+
+    def rate_limited(self, outcome: dict[str, Any]) -> datetime.datetime | None | bool:
+        """Requeue a slot whose session the provider's quota stopped, and say until when to wait.
+
+        The quota is a property of the account, not of the model's work on the task, so a
+        session it cuts short is an infrastructure failure: its slot runs again from the
+        start as a new attempt, and the cut session stays in the history. Returns False
+        when the provider did not refuse, else the reset time (None if it was not given).
+        """
+        if not self.config.get("wait_for_provider_quota") or outcome["state"] == "completed":
+            return False
+        call = self._last_call(outcome["session_id"])
+        if not call or call["http_status"] != 429:
+            return False
+        slot_id = self.database.session(outcome["session_id"])["slot_id"]
+        attempts = self.database.slot_attempts(slot_id)
+        requeued = len(attempts) < MAX_RATE_LIMITED_ATTEMPTS
+        if requeued:
+            self.database.mark_slot_retry_pending(slot_id)
+        message, reset = "", None
+        base = (self.settings.data_dir / "artifacts" / "experiments" / self.experiment_id / "sessions"
+                / outcome["session_id"] / "0")
+        response = base / call["response_ref"] if call["response_ref"] else None
+        if response is not None and response.is_file():
+            message = response.read_text(encoding="utf-8", errors="replace")[:2000]
+            found = RATE_LIMIT_RESET.search(message)
+            if found:
+                reset = datetime.datetime.strptime(found.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=PROVIDER_TIMEZONE)
+        record = {"recorded_at": utc_now(), "session_id": outcome["session_id"], "slot_id": slot_id,
+                  "attempt": len(attempts), "requeued": requeued, "reset_at": reset.isoformat() if reset else None,
+                  "provider_message": message}
+        with (self.trusted / "rate-limited.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        print(json.dumps({"rate_limited": record}, sort_keys=True), flush=True)
+        return reset
+
+    def wait_for_quota(self, reset: datetime.datetime | None) -> bool:
+        """Sleep until the provider quota resets; False when the stop file appears first."""
+        if reset is None:
+            seconds = RATE_LIMIT_DEFAULT_WAIT_SECONDS
+        else:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            seconds = (reset - now).total_seconds() + RATE_LIMIT_MARGIN_SECONDS
+        deadline = time.monotonic() + max(60, min(seconds, RATE_LIMIT_MAX_WAIT_SECONDS))
+        stop = self.settings.data_dir / "stop" / self.experiment_id
+        while (left := deadline - time.monotonic()) > 0:
+            if stop.exists():
+                return False
+            time.sleep(min(60, left))
+        return True
+
+    def requeue_rate_limited(self) -> list[dict[str, Any]]:
+        """Put back slots that ended incomplete only because the provider answered 429."""
+        rows = self.database.query(
+            """SELECT r.id AS slot_id, s.id AS session_id, s.attempt FROM run_slots r JOIN sessions s ON s.slot_id=r.id
+               WHERE r.experiment_id=? AND r.state='incomplete'
+                 AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=r.id)
+               ORDER BY r.created_at, r.id""", (self.experiment_id,))
+        done = []
+        for row in rows:
+            call = self._last_call(row["session_id"])
+            if call and call["http_status"] == 429 and row["attempt"] < MAX_RATE_LIMITED_ATTEMPTS:
+                self.database.mark_slot_retry_pending(row["slot_id"])
+                done.append(dict(row))
+        if done:
+            atomic_json(self.trusted / f"requeued-rate-limited-{utc_now().replace(':', '')}.json",
+                        {"experiment_id": self.experiment_id, "recorded_at": utc_now(),
+                         "reason": "provider answered HTTP 429 (plan quota reached); the model did no work on the task",
+                         "slots": done})
+        return done
 
     def pack_finished(self) -> list[dict[str, Any]]:
         """Pack every finished session of this experiment that is not packed yet."""
@@ -379,7 +468,8 @@ class Campaign:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m uharness.featurebench")
-    parser.add_argument("command", choices=["validate", "prepare", "run", "status", "pack", "unpack"])
+    parser.add_argument("command", choices=["validate", "prepare", "run", "status", "pack", "unpack",
+                                                   "requeue-rate-limited"])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--session", help="unpack: the session to restore")
     args = parser.parse_args(argv)
@@ -390,6 +480,8 @@ def main(argv: list[str] | None = None) -> int:
         output: Any = campaign.database.experiment_summary(campaign.experiment_id)
     elif args.command == "pack":
         output = campaign.pack_finished()
+    elif args.command == "requeue-rate-limited":
+        output = campaign.requeue_rate_limited()
     elif args.command == "unpack":
         if not args.session:
             parser.error("unpack needs --session")

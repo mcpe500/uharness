@@ -381,7 +381,13 @@ class Database:
             previous = connection.execute(
                 "SELECT * FROM sessions WHERE slot_id=? ORDER BY attempt DESC LIMIT 1", (slot_id,)
             ).fetchone()
-            if previous is not None and previous["state"] in {"running", "completed", "evaluated"}:
+            # A finished session is final unless its slot was explicitly put back for retry
+            # (an infrastructure cut, such as a provider quota refusal); the summary then
+            # counts the latest attempt.
+            if previous is not None and (
+                previous["state"] == "running"
+                or (previous["state"] in {"completed", "evaluated"} and slot["state"] != "retry_pending")
+            ):
                 raise RuntimeError(f"slot {slot_id} already has terminal or active session")
             attempt = 1 if previous is None else previous["attempt"] + 1
             session_id = new_id("session")

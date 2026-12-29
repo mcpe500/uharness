@@ -9,6 +9,8 @@ All notable changes to this project are documented in this file. The format foll
   the provider gives, and every refusal is recorded in `rate-limited.jsonl`.
 - `python -m uharness.featurebench requeue-rate-limited` puts back slots that ended
   incomplete only because of such a refusal, and writes the list it requeued.
+- A session cut by HTTP 429 after Codex left part of a patch also runs again; the summary
+  counts the latest attempt of each slot.
 
 ## Unreleased
 

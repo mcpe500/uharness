@@ -293,7 +293,9 @@ class Campaign:
         start as a new attempt, and the cut session stays in the history. Returns False
         when the provider did not refuse, else the reset time (None if it was not given).
         """
-        if not self.config.get("wait_for_provider_quota") or outcome["state"] == "completed":
+        # A 429 can also cut a session after Codex has written part of a patch; that patch was
+        # graded, but it is not the model's finished work, so the slot runs again all the same.
+        if not self.config.get("wait_for_provider_quota"):
             return False
         call = self._last_call(outcome["session_id"])
         if not call or call["http_status"] != 429:
@@ -336,10 +338,10 @@ class Campaign:
         return True
 
     def requeue_rate_limited(self) -> list[dict[str, Any]]:
-        """Put back slots that ended incomplete only because the provider answered 429."""
+        """Put back slots whose latest session the provider cut with HTTP 429, with or without a patch."""
         rows = self.database.query(
-            """SELECT r.id AS slot_id, s.id AS session_id, s.attempt FROM run_slots r JOIN sessions s ON s.slot_id=r.id
-               WHERE r.experiment_id=? AND r.state='incomplete'
+            """SELECT r.id AS slot_id, s.id AS session_id, s.attempt, r.state FROM run_slots r JOIN sessions s ON s.slot_id=r.id
+               WHERE r.experiment_id=? AND r.state IN ('incomplete','completed')
                  AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=r.id)
                ORDER BY r.created_at, r.id""", (self.experiment_id,))
         done = []
@@ -351,7 +353,7 @@ class Campaign:
         if done:
             atomic_json(self.trusted / f"requeued-rate-limited-{utc_now().replace(':', '')}.json",
                         {"experiment_id": self.experiment_id, "recorded_at": utc_now(),
-                         "reason": "provider answered HTTP 429 (plan quota reached); the model did no work on the task",
+                         "reason": "provider answered HTTP 429 (plan quota reached) and cut the session; a patch it left, if any, is not the model's finished work",
                          "slots": done})
         return done
 

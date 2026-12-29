@@ -311,6 +311,36 @@ class Slots(unittest.TestCase):
             self.assertFalse(self.campaign.wait_for_quota(None))
         sleep.assert_not_called()
 
+    def test_quota_cut_after_a_patch_is_run_again_and_the_latest_attempt_counts(self):
+        self.prepare()
+        graded = self.fake_run("diff --git a b", False, 1)
+        cut = []
+
+        def run(command, **kwargs):
+            result = graded(command, **kwargs)
+            if "infer_entry" in " ".join(map(str, command)) and not cut:
+                session = kwargs["env"]["UHARNESS_SESSION_ID"]
+                cut.append(session)
+                request = self.campaign.database.create_request(session, "requests/q/inbound.json")
+                call = self.campaign.database.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
+                self.campaign.database.update_model_call(call, status="provider_error", http_status=429)
+            return result
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=run):
+            first = self.campaign.run()
+        self.assertEqual(first["summary"]["slots"], {"completed": 2})
+        self.assertEqual(len(self.campaign.requeue_rate_limited()), 1)
+        self.campaign.config["wait_for_provider_quota"] = True
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=run), \
+                patch.object(self.campaign, "wait_for_quota", return_value=True) as wait:
+            second = self.campaign.run()
+        wait.assert_not_called()
+        self.assertEqual(second["summary"]["slots"], {"completed": 2})
+        self.assertEqual(second["summary"]["fail"], 2)
+        attempts = self.campaign.database.query("SELECT attempt FROM sessions WHERE id!=? ORDER BY started_at", (cut[0],))
+        self.assertIn(2, [a["attempt"] for a in attempts])
+
 
 if __name__ == "__main__":
     unittest.main()

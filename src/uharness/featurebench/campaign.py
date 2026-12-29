@@ -57,7 +57,7 @@ EXPECTED = {
 ALLOWED = set(EXPECTED) | {"experiment_id", "phase", "replications", "task_ids", "session_timeout_seconds",
                            "gateway_host_port", "remove_image_after_use", "known_reference_failures",
                            "launch_requires", "pack_finished_sessions",
-                           "exclude_reference_failures", "wait_for_provider_quota"}
+                           "exclude_reference_failures", "wait_for_provider_quota", "apt_mirror"}
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -390,6 +390,8 @@ class Campaign:
                "UHARNESS_FB_CODEX_TEMPLATE": str(TEMPLATE), "UHARNESS_FB_MODEL_CATALOG": str(CATALOG),
                "UHARNESS_FB_GATEWAY_PORT": str(self.port), "UHARNESS_FB_CODEX_VERSION": self.config["codex_version"],
                "PYTHONPATH": str(ROOT / "src")}
+        if self.config.get("apt_mirror"):
+            env["UHARNESS_FB_APT_MIRROR"] = self.config["apt_mirror"]
         timeout = int(self.config.get("session_timeout_seconds", 3600))
         command = [sys.executable, "-m", "uharness.featurebench.infer_entry", "--agent", "codex",
                    "--model", self.config["model"], "--base-url", f"http://127.0.0.1:{self.port}/v1",
@@ -401,7 +403,8 @@ class Campaign:
                    # output directory, so forcing this one task changes nothing else.
                    "--force-rerun", instance,
                    "--output-dir", str(work / "infer"), "--timeout", str(timeout)]
-        artifacts.write_json("featurebench-command.json", {"command": command[1:], "featurebench_version": FEATUREBENCH_VERSION})
+        artifacts.write_json("featurebench-command.json", {"command": command[1:], "featurebench_version": FEATUREBENCH_VERSION,
+                                                           "apt_mirror": self.config.get("apt_mirror")})
         started = time.monotonic()
         with (work / "infer-stdout.log").open("wb") as out, (work / "infer-stderr.log").open("wb") as err:
             process = subprocess.run(command, env=env, cwd=work, stdout=out, stderr=err, timeout=timeout + 1800)

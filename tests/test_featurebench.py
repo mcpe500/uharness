@@ -341,6 +341,26 @@ class Slots(unittest.TestCase):
         attempts = self.campaign.database.query("SELECT attempt FROM sessions WHERE id!=? ORDER BY started_at", (cut[0],))
         self.assertIn(2, [a["attempt"] for a in attempts])
 
+class AptMirror(unittest.TestCase):
+    def test_line_rewrites_only_the_aliyun_ubuntu_source(self):
+        from uharness.featurebench.codex import apt_mirror_line
+        line = apt_mirror_line("http://archive.ubuntu.com/ubuntu")
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "sources.list"
+            source.write_text("deb http://mirrors.aliyun.com/ubuntu/ jammy main\n"
+                              "deb http://mirrors.aliyun.com/ubuntu jammy-updates main\ndeb http://other/x jammy main\n")
+            script = line.replace("/etc/apt/sources.list ", f"{source} ", 1)
+            subprocess.run(["bash", "-c", script], check=True)
+            self.assertEqual(source.read_text(), "deb http://archive.ubuntu.com/ubuntu/ jammy main\n"
+                             "deb http://archive.ubuntu.com/ubuntu/ jammy-updates main\ndeb http://other/x jammy main\n")
+        for bad in ("ftp://x", "http://x/'; rm -rf /", "http://x#y"):
+            with self.assertRaises(ValueError):
+                apt_mirror_line(bad)
+
+    def test_campaign_passes_the_mirror_to_infer(self):
+        config = campaign.load_config(Path(__file__).resolve().parents[1] / "configs/experiments/featurebench-baseline-r4.yaml")
+        self.assertEqual(config["apt_mirror"], "http://archive.ubuntu.com/ubuntu")
+
 
 if __name__ == "__main__":
     unittest.main()

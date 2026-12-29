@@ -59,3 +59,17 @@ def run_command(instruction: str) -> str:
         f"-- {shlex.quote(instruction)}"
         " | tee /agent-logs/codex_events.jsonl"
     )
+
+
+def apt_mirror_line(mirror: str) -> str:
+    """Point the task image's apt sources at `mirror` before apt-get runs.
+
+    The official images list mirrors.aliyun.com, which this VPS reaches at about 30 KB/s,
+    so installing the agent's tools (tmux, asciinema, curl) took up to 25 minutes. Only
+    the package source changes; the repository, its Python environment and the separate
+    evaluation container are untouched.
+    """
+    if not mirror.startswith(("http://", "https://")) or any(c in mirror for c in "#'\"; \n"):
+        raise ValueError(f"unsupported apt mirror: {mirror!r}")
+    return ("for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; "
+            f"do [ -f \"$f\" ] && sed -i 's#https\\?://mirrors.aliyun.com/ubuntu/\\?#{mirror.rstrip('/')}/#g' \"$f\"; done; true")

@@ -21,6 +21,15 @@ class UHarnessCodexAgent(CodexAgent):
             raise RuntimeError(f"{key} is required for the U-Harness Codex agent")
         return value
 
+    @property
+    def install_script(self) -> str:
+        script = super().install_script
+        mirror = os.environ.get("UHARNESS_FB_APT_MIRROR", "")
+        if not mirror:
+            return script
+        head, _, rest = script.partition("\n")
+        return f"{head}\n{codex.apt_mirror_line(mirror)}\n{rest}" if head.startswith("#!") else f"{codex.apt_mirror_line(mirror)}\n{script}"
+
     def get_env_setup_script(self) -> str:
         template = Path(self._setting("UHARNESS_FB_CODEX_TEMPLATE")).read_text(encoding="utf-8")
         catalog = Path(self._setting("UHARNESS_FB_MODEL_CATALOG")).read_text(encoding="utf-8")

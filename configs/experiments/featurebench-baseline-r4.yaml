@@ -39,6 +39,11 @@ exclude_reference_failures: true
 # start as a new attempt (the cut session stays in the history) after the reset time the
 # provider gives; each refusal is written to trusted/featurebench/<experiment>/rate-limited.jsonl.
 wait_for_provider_quota: true
+# The task images' apt sources point at mirrors.aliyun.com, which this VPS reaches at
+# about 30 KB/s (archive.ubuntu.com: about 1 MB/s, measured 2026-12-29). Installing the
+# agent's tools (tmux, asciinema, curl) then took up to 25 minutes per session. Only
+# the package source of that install changes; the graded evaluation container does not.
+apt_mirror: http://archive.ubuntu.com/ubuntu
 launch_requires:
   reference_solution_gate: true
   provider_policy_approval: true

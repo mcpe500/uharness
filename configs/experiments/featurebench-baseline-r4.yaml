@@ -35,6 +35,10 @@ pack_finished_sessions: true
 # Tasks whose official gold patch fails on this machine are not run; prepare writes each
 # one, with the failing tests, error lines and cause, to trusted/featurebench/<experiment>/excluded.json.
 exclude_reference_failures: true
+# When Z.ai answers HTTP 429 because the plan quota is used up, the slot runs again from the
+# start as a new attempt (the cut session stays in the history) after the reset time the
+# provider gives; each refusal is written to trusted/featurebench/<experiment>/rate-limited.jsonl.
+wait_for_provider_quota: true
 launch_requires:
   reference_solution_gate: true
   provider_policy_approval: true

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The format follows Keep a Changelog.
 
+## FeatureBench: wait for the provider quota
+
+- A session the provider stops with HTTP 429 (plan quota used up) no longer spends its slot:
+  with `wait_for_provider_quota`, the slot runs again as a new attempt after the reset time
+  the provider gives, and every refusal is recorded in `rate-limited.jsonl`.
+- `python -m uharness.featurebench requeue-rate-limited` puts back slots that ended
+  incomplete only because of such a refusal, and writes the list it requeued.
+
 ## Unreleased
 
 - FeatureBench: `exclude_reference_failures` leaves out exactly the tasks whose official gold patch failed in `validate`, and records each with its failing tests, error lines and cause in `excluded.json` and in the experiment configuration. Enabled in `featurebench-baseline-r4.yaml`: on 2026-12-28 several astropy gold patches fail because the leap-second file in the official image is past its expiry date.

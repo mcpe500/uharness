@@ -267,6 +267,12 @@ configuration and records every model call through the gateway.
 5. Start with `configs/experiments/featurebench-pilot-v001.yaml` (one task, one session). It is a
    paid session: run it only with approval.
 
+Provider quota: with `wait_for_provider_quota: true`, a session cut by HTTP 429 is recorded in
+`trusted/featurebench/<experiment>/rate-limited.jsonl`, its slot becomes `retry_pending`, and
+`run` sleeps until the reset time in the provider's message (checking the stop file every
+minute). Slots spent by 429s before this existed are put back with
+`python -m uharness.featurebench requeue-rate-limited --config <config>`.
+
 ## 9. Check, publish, and verify
 
 Publication normally stops if a finalized session has no manifest. After

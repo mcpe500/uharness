@@ -244,6 +244,73 @@ class Slots(unittest.TestCase):
         self.assertEqual(record["failed_tests"]["PASS_TO_PASS"], ["t::old"])
         self.assertTrue(record["error_lines"][0].startswith("E   astropy"))
 
+    def quota_run(self, refusals):
+        """Like fake_run, but the first `refusals` sessions get one HTTP 429 and no patch."""
+        graded = self.fake_run("diff --git a b", True, 1)
+        seen = []
+
+        def run(command, **kwargs):
+            if "infer_entry" not in " ".join(map(str, command)) or len(seen) >= refusals:
+                return graded(command, **kwargs)
+            session = kwargs["env"]["UHARNESS_SESSION_ID"]
+            seen.append(session)
+            output = Path(command[command.index("--output-dir") + 1]) / "2026-12-29__00-00-00"
+            output.mkdir(parents=True)
+            (output / "output.jsonl").write_text(json.dumps(
+                {"instance_id": self.instance, "model_patch": "", "success": False,
+                 "error": "Agent did not complete successfully"}) + "\n")
+            base = self.data / "artifacts" / "experiments" / self.campaign.experiment_id / "sessions" / session / "0"
+            (base / "requests" / "q").mkdir(parents=True)
+            (base / "requests" / "q" / "upstream-response.json").write_text(json.dumps(
+                {"body": {"error": {"code": "rate_limit_exceeded", "message": "Usage limit reached for 5 hour. "
+                                    "Your limit will reset at 2026-12-29 13:59:25"}}, "status_code": 429}))
+            request = self.campaign.database.create_request(session, "requests/q/inbound.json")
+            call = self.campaign.database.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
+            self.campaign.database.update_model_call(call, status="provider_error", http_status=429,
+                                                     finish_reason="rate_limit_exceeded",
+                                                     response_ref="requests/q/upstream-response.json")
+            return subprocess.CompletedProcess(command, 0)
+        return run
+
+    def test_provider_quota_refusal_waits_and_runs_the_slot_again(self):
+        self.prepare()
+        self.campaign.config["wait_for_provider_quota"] = True
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.quota_run(1)), \
+                patch.object(self.campaign, "wait_for_quota", return_value=True) as wait:
+            result = self.campaign.run()
+        self.assertEqual(result["summary"]["slots"], {"completed": 2})
+        self.assertEqual(result["summary"]["pass"], 2)
+        reset = wait.call_args.args[0]
+        self.assertEqual(reset.isoformat(), "2026-12-29T13:59:25+08:00")
+        attempts = self.campaign.database.query("SELECT attempt,state FROM sessions ORDER BY started_at")
+        self.assertEqual([(a["attempt"], a["state"]) for a in attempts], [(1, "failed"), (2, "evaluated"), (1, "evaluated")])
+        records = [json.loads(line) for line in (self.campaign.trusted / "rate-limited.jsonl").read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["requeued"])
+        self.assertIn("Usage limit reached", records[0]["provider_message"])
+
+    def test_quota_refusals_already_spent_are_requeued_with_a_record(self):
+        self.prepare()
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=self.quota_run(1)):
+            result = self.campaign.run()
+        self.assertEqual(result["summary"]["slots"], {"completed": 1, "incomplete": 1})
+        done = self.campaign.requeue_rate_limited()
+        self.assertEqual(len(done), 1)
+        self.assertEqual(self.campaign.database.experiment_summary(self.campaign.experiment_id)["slots"],
+                         {"completed": 1, "retry_pending": 1})
+        self.assertEqual(len(list(self.campaign.trusted.glob("requeued-rate-limited-*.json"))), 1)
+        self.assertEqual(self.campaign.requeue_rate_limited(), [])
+
+    def test_wait_for_quota_stops_on_the_stop_file(self):
+        stop = self.data / "stop" / self.campaign.experiment_id
+        stop.parent.mkdir(parents=True)
+        stop.touch()
+        with patch.object(campaign.time, "sleep") as sleep:
+            self.assertFalse(self.campaign.wait_for_quota(None))
+        sleep.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -272,6 +272,9 @@ Provider quota: with `wait_for_provider_quota: true`, a session cut by HTTP 429 
 `run` sleeps until the reset time in the provider's message (checking the stop file every
 minute). Slots spent by 429s before this existed are put back with
 `python -m uharness.featurebench requeue-rate-limited --config <config>`.
+Slots left incomplete because the provider's answer stream or connection broke off are put
+back with `python -m uharness.featurebench requeue-interrupted --config <config>`; the list is
+written to `requeued-interrupted-<time>.json` in the same folder.
 
 ## 9. Check, publish, and verify
 

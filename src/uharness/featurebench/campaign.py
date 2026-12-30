@@ -45,6 +45,9 @@ RATE_LIMIT_MARGIN_SECONDS = 120
 RATE_LIMIT_DEFAULT_WAIT_SECONDS = 900
 RATE_LIMIT_MAX_WAIT_SECONDS = 5 * 3600 + 900
 MAX_RATE_LIMITED_ATTEMPTS = 6
+# The provider's answer stream or the connection to it broke off before the turn ended:
+# the session stopped for a reason outside the model's work on the task.
+INTERRUPTED_CALL_STATES = {"stream_interrupted", "transport_error"}
 EXPECTED = {
     "schema_version": "uharness.experiment.v1", "benchmark": "featurebench", "harness": "featurebench-official",
     "featurebench_version": FEATUREBENCH_VERSION, "dataset_repository": DATASET_REPOSITORY,
@@ -281,7 +284,7 @@ class Campaign:
 
     def _last_call(self, session_id: str) -> dict[str, Any] | None:
         rows = self.database.query(
-            """SELECT m.http_status,m.response_ref FROM model_calls m JOIN requests r ON r.id=m.request_id
+            """SELECT m.http_status,m.status,m.response_ref FROM model_calls m JOIN requests r ON r.id=m.request_id
                WHERE r.session_id=? ORDER BY r.sequence DESC, m.attempt DESC LIMIT 1""", (session_id,))
         return rows[0] if rows else None
 
@@ -354,6 +357,29 @@ class Campaign:
             atomic_json(self.trusted / f"requeued-rate-limited-{utc_now().replace(':', '')}.json",
                         {"experiment_id": self.experiment_id, "recorded_at": utc_now(),
                          "reason": "provider answered HTTP 429 (plan quota reached) and cut the session; a patch it left, if any, is not the model's finished work",
+                         "slots": done})
+        return done
+
+    def requeue_interrupted(self) -> list[dict[str, Any]]:
+        """Put back incomplete slots whose latest session stopped because the provider's stream broke off."""
+        rows = self.database.query(
+            """SELECT r.id AS slot_id, s.id AS session_id, s.attempt, s.termination FROM run_slots r
+               JOIN sessions s ON s.slot_id=r.id
+               WHERE r.experiment_id=? AND r.state='incomplete'
+                 AND s.attempt=(SELECT MAX(attempt) FROM sessions WHERE slot_id=r.id)
+               ORDER BY r.created_at, r.id""", (self.experiment_id,))
+        done = []
+        for row in rows:
+            call = self._last_call(row["session_id"])
+            if (call and call["status"] in INTERRUPTED_CALL_STATES and call["http_status"] != 429
+                    and row["attempt"] < MAX_RATE_LIMITED_ATTEMPTS):
+                self.database.mark_slot_retry_pending(row["slot_id"])
+                done.append(dict(row, last_call_status=call["status"]))
+        if done:
+            atomic_json(self.trusted / f"requeued-interrupted-{utc_now().replace(':', '')}.json",
+                        {"experiment_id": self.experiment_id, "recorded_at": utc_now(),
+                         "reason": "the provider's answer stream or connection broke off and the session stopped; "
+                                   "it is not the model's finished work",
                          "slots": done})
         return done
 
@@ -474,7 +500,7 @@ class Campaign:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m uharness.featurebench")
     parser.add_argument("command", choices=["validate", "prepare", "run", "status", "pack", "unpack",
-                                                   "requeue-rate-limited"])
+                                                   "requeue-rate-limited", "requeue-interrupted"])
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--session", help="unpack: the session to restore")
     args = parser.parse_args(argv)
@@ -487,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
         output = campaign.pack_finished()
     elif args.command == "requeue-rate-limited":
         output = campaign.requeue_rate_limited()
+    elif args.command == "requeue-interrupted":
+        output = campaign.requeue_interrupted()
     elif args.command == "unpack":
         if not args.session:
             parser.error("unpack needs --session")

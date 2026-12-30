@@ -303,6 +303,31 @@ class Slots(unittest.TestCase):
         self.assertEqual(len(list(self.campaign.trusted.glob("requeued-rate-limited-*.json"))), 1)
         self.assertEqual(self.campaign.requeue_rate_limited(), [])
 
+    def test_interrupted_stream_is_requeued_with_a_record(self):
+        self.prepare()
+        graded = self.fake_run("", False, 1)
+        cut = []
+
+        def run(command, **kwargs):
+            result = graded(command, **kwargs)
+            if "infer_entry" in " ".join(map(str, command)) and not cut:
+                session = kwargs["env"]["UHARNESS_SESSION_ID"]
+                cut.append(session)
+                request = self.campaign.database.create_request(session, "requests/q/inbound.json")
+                call = self.campaign.database.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
+                self.campaign.database.update_model_call(call, status="stream_interrupted", http_status=200)
+            return result
+        with patch.object(campaign, "fb_binary", return_value=Path("fb")), \
+                patch.object(campaign.subprocess, "run", side_effect=run):
+            result = self.campaign.run()
+        self.assertEqual(result["summary"]["slots"].get("incomplete"), 1)
+        self.assertEqual(self.campaign.requeue_rate_limited(), [])
+        done = self.campaign.requeue_interrupted()
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["last_call_status"], "stream_interrupted")
+        self.assertEqual(len(list(self.campaign.trusted.glob("requeued-interrupted-*.json"))), 1)
+        self.assertEqual(self.campaign.requeue_interrupted(), [])
+
     def test_wait_for_quota_stops_on_the_stop_file(self):
         stop = self.data / "stop" / self.campaign.experiment_id
         stop.parent.mkdir(parents=True)

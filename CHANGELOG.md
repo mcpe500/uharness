@@ -11,6 +11,8 @@ All notable changes to this project are documented in this file. The format foll
   incomplete only because of such a refusal, and writes the list it requeued.
 - A session cut by HTTP 429 after Codex left part of a patch also runs again; the summary
   counts the latest attempt of each slot.
+- When the provider's refusal gives a reset time (also the weekly limit), `run` waits until
+  it, up to 8 days, instead of waking after at most 5 h 15 min and spending another attempt.
 - `python -m uharness.featurebench requeue-interrupted` puts back incomplete slots whose latest
   session stopped because the provider's answer stream or connection broke off
   (`stream_interrupted`, `transport_error`), and writes the list it requeued.

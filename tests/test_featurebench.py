@@ -1,4 +1,5 @@
 """FeatureBench wiring with synthetic fixtures only: no FeatureBench, Docker, provider or dataset."""
+import datetime
 import json
 import subprocess
 import tempfile
@@ -327,6 +328,15 @@ class Slots(unittest.TestCase):
         self.assertEqual(done[0]["last_call_status"], "stream_interrupted")
         self.assertEqual(len(list(self.campaign.trusted.glob("requeued-interrupted-*.json"))), 1)
         self.assertEqual(self.campaign.requeue_interrupted(), [])
+
+    def test_wait_for_quota_waits_for_a_weekly_reset_days_away(self):
+        clock = [0.0]
+        reset = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3)
+        with patch.object(campaign.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(campaign.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            self.assertTrue(self.campaign.wait_for_quota(reset))
+        self.assertGreater(clock[0], 3 * 86400 - 60)
+        self.assertLess(clock[0], 3 * 86400 + 300)
 
     def test_wait_for_quota_stops_on_the_stop_file(self):
         stop = self.data / "stop" / self.campaign.experiment_id

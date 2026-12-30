@@ -44,6 +44,9 @@ PROVIDER_TIMEZONE = datetime.timezone(datetime.timedelta(hours=8))
 RATE_LIMIT_MARGIN_SECONDS = 120
 RATE_LIMIT_DEFAULT_WAIT_SECONDS = 900
 RATE_LIMIT_MAX_WAIT_SECONDS = 5 * 3600 + 900
+# The plan also has a weekly limit; when the provider gives its reset time, wait for it
+# (up to 8 days) rather than waking early and spending another attempt on a refusal.
+RATE_LIMIT_MAX_KNOWN_WAIT_SECONDS = 8 * 86400
 MAX_RATE_LIMITED_ATTEMPTS = 6
 # The provider's answer stream or the connection to it broke off before the turn ended:
 # the session stopped for a reason outside the model's work on the task.
@@ -332,7 +335,8 @@ class Campaign:
         else:
             now = datetime.datetime.now(datetime.timezone.utc)
             seconds = (reset - now).total_seconds() + RATE_LIMIT_MARGIN_SECONDS
-        deadline = time.monotonic() + max(60, min(seconds, RATE_LIMIT_MAX_WAIT_SECONDS))
+        limit = RATE_LIMIT_MAX_WAIT_SECONDS if reset is None else RATE_LIMIT_MAX_KNOWN_WAIT_SECONDS
+        deadline = time.monotonic() + max(60, min(seconds, limit))
         stop = self.settings.data_dir / "stop" / self.experiment_id
         while (left := deadline - time.monotonic()) > 0:
             if stop.exists():

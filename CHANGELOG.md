@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file. The format follows Keep a Changelog.
 
+## FeatureBench: baseline on the benchmark computer
+
+- Configuration `featurebench-baseline-r4-gpu.yaml`: the r4 baseline as a new experiment
+  (`featurebench-baseline-r4-gpu-v001`) on the GTX 1070 Ti benchmark computer.
+
 ## FeatureBench: wait for the provider quota
 
 - A session the provider stops with HTTP 429 (plan quota used up) no longer spends its slot:

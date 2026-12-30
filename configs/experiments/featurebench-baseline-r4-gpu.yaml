@@ -1,0 +1,52 @@
+# FeatureBench baseline on the benchmark computer (GTX 1070 Ti server, node gpu-1070ti-01):
+# the same protocol as featurebench-baseline-r4, as a new experiment on that machine, so that
+# the Codex-only sessions and the later U-Harness sessions run on one computer.
+# FeatureBench baseline: the official fast split (100 Level 1 tasks) x 4 replications,
+# run and graded by the official FeatureBench 0.3.0 harness. Codex uses the same
+# configuration as the BigCodeBench baseline; its model calls go through the gateway.
+# Tasks are ordered by image, and each image is removed once its tasks are done, so
+# the VPS holds one task image at a time. Each finished session is packed into one
+# tar.zst, checked file by file against the originals before they are removed.
+schema_version: uharness.experiment.v1
+experiment_id: featurebench-baseline-r4-gpu-v001
+phase: main
+benchmark: featurebench
+harness: featurebench-official
+featurebench_version: 0.3.0
+dataset_repository: LiberCoders/FeatureBench
+dataset_revision: 6ed8be1152d3a159317122141dcbdfcfa911ba34
+dataset_split: fast
+level: 1
+replications: 4
+concurrency: 1
+mode: baseline
+provider: zai
+model: glm-5.3-flash
+codex_version: 0.175.0
+reasoning_effort: max
+reasoning_summary: none
+provider_request_retries: 0
+provider_stream_retries: 0
+web_search: disabled
+additional_compression: false
+local_slm: false
+intelligent_routing: false
+session_timeout_seconds: 3600
+gateway_host_port: 18080
+remove_image_after_use: true
+pack_finished_sessions: true
+# Tasks whose official gold patch fails on this machine are not run; prepare writes each
+# one, with the failing tests, error lines and cause, to trusted/featurebench/<experiment>/excluded.json.
+exclude_reference_failures: true
+# When Z.ai answers HTTP 429 because the plan quota is used up, the slot runs again from the
+# start as a new attempt (the cut session stays in the history) after the reset time the
+# provider gives; each refusal is written to trusted/featurebench/<experiment>/rate-limited.jsonl.
+wait_for_provider_quota: true
+# The task images' apt sources point at mirrors.aliyun.com, which this VPS reaches at
+# about 30 KB/s (archive.ubuntu.com: about 1 MB/s, measured 2026-12-29). Installing the
+# agent's tools (tmux, asciinema, curl) then took up to 25 minutes per session. Only
+# the package source of that install changes; the graded evaluation container does not.
+apt_mirror: http://archive.ubuntu.com/ubuntu
+launch_requires:
+  reference_solution_gate: true
+  provider_policy_approval: true

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file. The format follows Keep a Changelog.
 
+## BigCodeBench-Hard: baseline on the benchmark computer
+
+- Configuration `bcb-hard-baseline-r3-gpu.yaml` (`bcb-hard-baseline-r3-gpu-v001`): the r3
+  baseline as a new experiment on the GTX 1070 Ti benchmark computer.
+- `wait_for_provider_quota` for BigCodeBench: a session cut by HTTP 429 runs again at most once
+  after the quota resets, does not count as a missing solution, and is recorded in
+  `rate-limited.jsonl`. Without the option nothing changes.
+
 ## FeatureBench: baseline on the benchmark computer
 
 - Configuration `featurebench-baseline-r4-gpu.yaml`: the r4 baseline as a new experiment

@@ -45,9 +45,11 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
         if canonical_bytes(config.get(key)) != canonical_bytes(value):
             raise RuntimeError(f"protocol mismatch: {key}")
     allowed = set(expected) | {"replications", "launch_requires", "task_limit", "exclude_hard_task_ids", "docker_network",
-                              "known_reference_failures"}
+                              "known_reference_failures", "wait_for_provider_quota"}
     if set(config) - allowed or config.get("docker_network", NETWORK) != NETWORK:
         raise RuntimeError("unsupported configuration or network override")
+    if type(config.get("wait_for_provider_quota", False)) is not bool:
+        raise RuntimeError("wait_for_provider_quota must be true or false")
     gates = config.get("launch_requires", {})
     required = {"reference_solution_gate", "provider_policy_approval", "live_provider_gate",
                 "explicit_hard_campaign_flag" if args.subset == "hard" else "explicit_campaign_flag"}

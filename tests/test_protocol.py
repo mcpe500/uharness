@@ -14,7 +14,7 @@ import httpx
 import yaml
 from fastapi import HTTPException, Request
 
-from uharness import cli, evaluation, protocol
+from uharness import cli, evaluation, protocol, quota
 from uharness.config import Settings
 from uharness.gateway.app import Gateway
 from uharness.runner import RunnerEnvironment, SessionRunner, render_config, termination_reason
@@ -337,6 +337,65 @@ class Launch(Fixture):
                     cli._run_like(args, self.settings)
                 runtime[component] = original
             self.assertEqual(agent.call_count, 1)
+
+    def test_quota_refusal_runs_the_slot_again_at_most_once(self):
+        """Every session of the first task is refused; the second task is not."""
+        self.config.update(phase="main", experiment_id="fixture", wait_for_provider_quota=True)
+        del self.config["task_limit"], self.config["exclude_hard_task_ids"]
+        config = self.root / "config.yaml"
+        config.write_text(yaml.safe_dump(self.config))
+        args = cli._parser().parse_args([
+            "run", "--experiment", "fixture", "--phase", "main", "--subset", "full", "--config", str(config),
+            "--model-catalog", str(config), "--provider-key-file", "unused", "--provider-gate", str(config),
+            "--reference-sha256", "unused", "--frozen-sha256", "unused", "--confirm-provider-policy",
+            "--yes-i-approve-provider-usage"])
+        spec = protocol.binding(["one", "two"], self.manifest, "main")
+        plan = {**self.config, "runtime": {"agent": "test"}, "not_evaluated_ids": [], "seed": 0,
+                "model_catalog_sha256": sha256_file(config), "reference": spec,
+                "protocol_version": self.settings.protocol_version}
+        args.frozen_sha256 = protocol.digest(plan)
+        ran = []
+
+        def simulate(experiment, slot, task, **kwargs):
+            sid = self.db.start_session(slot["id"], retry_of=kwargs["retry_of"])["id"]
+            ran.append((task["id"], kwargs["retry_of"] is not None))
+            artifacts = SessionArtifacts(self.artifacts, experiment, sid)
+            refused = task["id"] == "one"
+            artifacts.write_json("response.json", {"message": "Your limit will reset at 2026-12-29 13:59:25"})
+            request = self.db.create_request(sid, "inbound.json")
+            call = self.db.start_model_call(request["id"], "u", "glm-5.3-flash", True, "r")
+            self.db.update_model_call(call, status="provider_error" if refused else "completed",
+                                      http_status=429 if refused else 200, response_ref="response.json")
+            self.db.finish_session(sid, "failed", "solution_missing")
+            return {"session_id": sid, "solution_sha256": None, "termination": "solution_missing"}
+
+        with (patch.object(cli, "_experiment_rows", return_value=(
+                  self.tasks, {t["id"]: self.records for t in self.tasks}, self.manifest)),
+              patch.object(cli, "_database", return_value=self.db),
+              patch.object(cli, "read_secret_file", return_value="synthetic"),
+              patch.object(protocol, "frozen_plan", return_value=plan),
+              patch.object(protocol, "runtime_identity", return_value=plan["runtime"]),
+              patch.object(quota, "wait") as wait,
+              patch.object(cli.SessionRunner, "run_session", side_effect=simulate),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(cli._run_like(args, self.settings), 0)
+        self.assertEqual(ran, [("one", False), ("one", True), ("two", False)])
+        self.assertEqual(wait.call_args.args[0].isoformat(), "2026-12-29T13:59:25+08:00")
+        lines = (self.root / "trusted/bigcodebench/fixture/rate-limited.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["requeued"] for line in lines], [True, False])
+
+    def test_quota_wait_ends_when_a_stop_is_requested(self):
+        with patch.object(quota.time, "sleep") as sleep:
+            quota.wait(None, lambda: True)
+        sleep.assert_not_called()
+
+    def test_hard_gpu_config_differs_only_in_identity_and_quota_rule(self):
+        base, gpu = (cli._experiment_config(protocol.ROOT / "configs/experiments" / name)
+                     for name in ("bcb-hard-baseline-r3.yaml", "bcb-hard-baseline-r3-gpu.yaml"))
+        self.assertTrue(gpu.pop("wait_for_provider_quota"))
+        self.assertEqual(gpu.pop("experiment_id"), "bcb-hard-baseline-r3-gpu-v001")
+        base.pop("experiment_id")
+        self.assertEqual(gpu, base)
 
     def test_incompatible_agent_image_error_message(self):
         expected = "# Python 3.10.16 x86_64\nnumpy==1.24.3"

@@ -18,7 +18,7 @@ from .dataset import agent_prompt, prepare_dataset
 from .evaluation import EvaluationError, evaluate_solution
 from .providers import live as live_provider
 from .runner import RunnerEnvironment, SessionRunner
-from . import protocol
+from . import protocol, quota
 from .storage.database import Database
 from .storage.publication import Publisher
 from .util import new_id, sha256_bytes, sha256_file, utc_now
@@ -457,7 +457,9 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
                 "experiment": database.experiment_summary(args.experiment),
             })
             return 1
-        if result.get("solution_sha256") is None:
+        refusal = (quota.refused(database, result["session_id"])
+                   if configuration.get("wait_for_provider_quota") else None)
+        if refusal is None and result.get("solution_sha256") is None:
             # One task without a solution is a final failed attempt, not a campaign failure.
             # Several in a row point to a broken pipeline, so stop spending provider credit.
             consecutive_no_solution += 1
@@ -472,7 +474,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
                     "experiment": database.experiment_summary(args.experiment),
                 })
                 return 1
-        else:
+        elif refusal is None:
             consecutive_no_solution = 0
         solution_path = settings.data_dir / "artifacts" / "experiments" / args.experiment / "sessions" / result["session_id"] / "0" / "solution.py"
         evaluation_error: str | None = None
@@ -506,6 +508,10 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         infrastructure = result.get("termination") in {"process_restart", "telemetry_persistence_failure"}
         if infrastructure and len(attempts) <= 1 and args.phase in {"main", "exploratory", "pilot"}:
             database.mark_slot_retry_pending(slot["id"])
+        if refusal is not None:
+            # A solution left by a cut session was scored above, but it is not finished work.
+            reset = quota.requeue(database, settings.data_dir, args.experiment, result["session_id"], refusal)
+            quota.wait(reset, lambda: _stop_requested(settings, args.experiment))
         results.append({"slot_id": slot["id"], **result, "evaluation": evaluation_result,
                         "evaluation_error": evaluation_error})
     _print({"status": "finished", "experiment_id": args.experiment, "sessions": len(results),

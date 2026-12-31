@@ -10,14 +10,14 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
+from .config import REASONING_EFFORT, Settings
 from .evaluation import (EGRESS_CONFIG, EGRESS_CONTAINER, EGRESS_IMAGE, EGRESS_NETWORK, EGRESS_PROXY, EVALUATOR,
                          EVALUATOR_SETTINGS, resolved_image_digest, validate_references)
 from .runner import AGENT_IMAGE, CODEX_SANDBOX_MODE, RunnerEnvironment, render_config
 from .util import atomic_json, canonical_bytes, require_safe_component, sha256_bytes, sha256_file, utc_now
 
 ROOT = Path(__file__).resolve().parents[2]
-NETWORK = "uharness-agent-internal"
+NETWORK = "uharness-qwen-agent-internal"
 
 
 def digest(value: Any) -> str:
@@ -34,7 +34,7 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
         "dataset_repository": manifest["repository"], "dataset_revision": manifest["revision"],
         "dataset_split": manifest["split"], "mode": "baseline", "concurrency": 1,
         "provider": settings.provider, "provider_base_url": settings.provider_base_url,
-        "model": settings.model, "codex_version": "0.175.0", "reasoning_effort": "max",
+        "model": settings.model, "codex_version": "0.175.0", "reasoning_effort": REASONING_EFFORT,
         "reasoning_summary": "none", "provider_request_retries": 0, "provider_stream_retries": 0,
         "additional_compression": False, "local_slm": False, "intelligent_routing": False,
         "web_search": "disabled", "provider_timeout_seconds": 300, "evaluator": EVALUATOR_SETTINGS,

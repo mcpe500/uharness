@@ -413,7 +413,7 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
     environment = RunnerEnvironment(
         provider_key=read_secret_file(args.provider_key_file),
         validated_model_catalog=args.model_catalog,
-        docker_network=config.get("docker_network", "uharness-agent-internal"),
+        docker_network=config.get("docker_network", "uharness-qwen-agent-internal"),
         agent_image=configuration["runtime"]["agent"],
         plan=configuration,
     )

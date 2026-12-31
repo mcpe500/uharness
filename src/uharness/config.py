@@ -10,8 +10,11 @@ from typing import Mapping
 
 from . import PROTOCOL_VERSION
 
-OFFICIAL_ZAI_RESPONSES_BASE_URL = "https://api.z.ai/api/v1"
-BASELINE_MODEL = "glm-5.3-flash"
+# This branch runs a second cloud model beside the baseline. Endpoint, model and effort come
+# from the untracked .env, so a private endpoint address never enters the repository.
+OFFICIAL_ZAI_RESPONSES_BASE_URL = os.environ.get("CLOUD_BASE_URL", "https://api.z.ai/api/v1").rstrip("/")
+BASELINE_MODEL = os.environ.get("CLOUD_MODEL", "glm-5.3-flash")
+REASONING_EFFORT = os.environ.get("CLOUD_REASONING_EFFORT", "max")
 SUPPORTED_PHASES = {"development", "smoke", "pilot", "exploratory", "main"}
 SUPPORTED_MODES = {"baseline"}
 
@@ -70,8 +73,8 @@ class Settings:
             raise ConfigurationError(
                 f"mode {self.mode!r} is not implemented; v0.1.0 supports only 'baseline'"
             )
-        if self.provider != "zai":
-            raise ConfigurationError("baseline provider must remain 'zai'")
+        if self.provider not in {"zai", "qwen"}:
+            raise ConfigurationError("provider must be 'zai' or 'qwen'")
         if self.model != BASELINE_MODEL:
             raise ConfigurationError(f"baseline model must remain {BASELINE_MODEL!r}")
         if self.telemetry_level != "full":

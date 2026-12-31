@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
+from .config import BASELINE_MODEL, REASONING_EFFORT, Settings
 from .security import Redactor
 from .storage.artifacts import SessionArtifacts
 from .storage.database import Database
@@ -28,6 +28,8 @@ def render_config(root: Path) -> str:
     template = (root / "configs/codex/config.toml.template").read_text(encoding="utf-8")
     if 'web_search = "disabled"' not in template.split("[model_providers.")[0].splitlines():
         raise RuntimeError("search must be disabled")
+    template = template.replace('model = "glm-5.3-flash"', f'model = "{BASELINE_MODEL}"', 1)
+    template = template.replace('model_reasoning_effort = "max"', f'model_reasoning_effort = "{REASONING_EFFORT}"', 1)
     return template.replace("__UHARNESS_CODEX_SANDBOX_MODE__", CODEX_SANDBOX_MODE)
 
 
@@ -49,8 +51,8 @@ class RunnerEnvironment:
     provider_key: str
     validated_model_catalog: Path
     plan: dict[str, Any]
-    reasoning_effort: str = "max"
-    docker_network: str = "uharness-agent-internal"
+    reasoning_effort: str = REASONING_EFFORT
+    docker_network: str = "uharness-qwen-agent-internal"
     agent_image: str = AGENT_IMAGE
     gateway_url: str = "http://gateway:8080/v1"
     session_timeout_seconds: int = 3600

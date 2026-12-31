@@ -1,14 +1,14 @@
-name: uharness
+name: uharness-qwen
 
 services:
   gateway:
     build:
       context: .
       dockerfile: Dockerfile.gateway
-    image: uharness-gateway:0.1.0
+    image: uharness-qwen-gateway:0.1.0
     restart: unless-stopped
     init: true
-    user: "10001:10001"
+    user: "1000:10001"  # the server account owns this run's key file
     read_only: true
     cap_drop:
       - ALL
@@ -22,6 +22,7 @@ services:
       CLOUD_PROVIDER: ${CLOUD_PROVIDER}
       CLOUD_MODEL: ${CLOUD_MODEL}
       CLOUD_BASE_URL: ${CLOUD_BASE_URL}
+      CLOUD_REASONING_EFFORT: ${CLOUD_REASONING_EFFORT}
       HOST_DATA_DIR: /srv/data
       HOST_EXPORT_DIR: /srv/export
       TELEMETRY_LEVEL: ${TELEMETRY_LEVEL}
@@ -122,17 +123,17 @@ services:
 
 networks:
   evaluator-internal:
-    name: uharness-evaluator-internal
+    name: uharness-qwen-evaluator-internal
     internal: true
   evaluator-egress:
-    name: uharness-evaluator-egress
+    name: uharness-qwen-evaluator-egress
   agent-internal:
-    name: uharness-agent-internal
+    name: uharness-qwen-agent-internal
     internal: true
   provider-egress:
-    name: uharness-provider-egress
+    name: uharness-qwen-provider-egress
   export-published:
-    name: uharness-export-published
+    name: uharness-qwen-export-published
 
 secrets:
   zai_api_key:

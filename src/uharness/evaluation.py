@@ -23,9 +23,9 @@ EVALUATOR_SETTINGS = {
 }
 
 
-EGRESS_NETWORK = "uharness-evaluator-internal"
+EGRESS_NETWORK = "uharness-qwen-evaluator-internal"
 EGRESS_PROXY = "http://evaluator-egress:3128"
-EGRESS_CONTAINER = "uharness-evaluator-egress-1"
+EGRESS_CONTAINER = "uharness-qwen-evaluator-egress-1"
 EGRESS_IMAGE = "mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687"
 EGRESS_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "evaluator-egress"
 

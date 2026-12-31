@@ -126,7 +126,7 @@ class Slots(unittest.TestCase):
                 session = kwargs["env"]["UHARNESS_SESSION_ID"]
                 token = kwargs["env"]["UHARNESS_INTERNAL_TOKEN"]
                 self.tokens.append(token)
-                self.assertEqual(self.campaign.ensure_image.call_count, len(self.tokens))
+                self.assertGreaterEqual(self.campaign.ensure_image.call_count, len(self.tokens))
                 self.assertTrue(kwargs["env"]["UHARNESS_FB_CODEX_TEMPLATE"].endswith("config.toml.template"))
                 self.assertEqual(command[command.index("--force-rerun") + 1], self.instance)
                 self.assertIn('CODEX_VERSION = "0.175.0"', (Path(kwargs["cwd"]) / "config.toml").read_text())

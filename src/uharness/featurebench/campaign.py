@@ -23,7 +23,7 @@ from typing import Any
 import yaml
 
 from .. import PROTOCOL_VERSION
-from ..config import Settings
+from ..config import BASELINE_MODEL, REASONING_EFFORT, Settings
 from ..disk import ensure_free_disk
 from ..security import Redactor
 from ..storage.artifacts import SessionArtifacts
@@ -34,7 +34,8 @@ from . import DATASET_REPOSITORY, DATASET_REVISION, DATASET_SPLIT, FEATUREBENCH_
 
 ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE = ROOT / "configs/codex/config.toml.template"
-CATALOG = ROOT / "configs/codex/models.json"
+# The second model has its own catalog, kept outside the repository with its endpoint settings.
+CATALOG = Path(os.environ.get("UHARNESS_MODEL_CATALOG") or ROOT / "configs/codex/models.json")
 FAILED_CALL_STATES = {"stream_interrupted", "provider_error", "transport_error", "client_disconnected",
                       "response_failed", "response_incomplete"}
 # Z.ai answers HTTP 429 "Usage limit reached for 5 hour. Your limit will reset at
@@ -48,6 +49,9 @@ RATE_LIMIT_MAX_WAIT_SECONDS = 5 * 3600 + 900
 # (up to 8 days) rather than waking early and spending another attempt on a refusal.
 RATE_LIMIT_MAX_KNOWN_WAIT_SECONDS = 8 * 86400
 MAX_RATE_LIMITED_ATTEMPTS = 6
+IMAGE_PULL_ATTEMPTS = 30
+IMAGE_PULL_RETRY_SECONDS = 60
+IMAGE_PULL_MIN_FREE_GIB = 40
 # The provider's answer stream or the connection to it broke off before the turn ended:
 # the session stopped for a reason outside the model's work on the task.
 INTERRUPTED_CALL_STATES = {"stream_interrupted", "transport_error"}
@@ -55,8 +59,8 @@ EXPECTED = {
     "schema_version": "uharness.experiment.v1", "benchmark": "featurebench", "harness": "featurebench-official",
     "featurebench_version": FEATUREBENCH_VERSION, "dataset_repository": DATASET_REPOSITORY,
     "dataset_revision": DATASET_REVISION, "dataset_split": DATASET_SPLIT, "level": 1, "mode": "baseline",
-    "concurrency": 1, "provider": "zai", "model": "glm-5.3-flash", "codex_version": "0.175.0",
-    "reasoning_effort": "max", "reasoning_summary": "none", "provider_request_retries": 0,
+    "concurrency": 1, "provider": os.environ.get("CLOUD_PROVIDER", "zai"), "model": BASELINE_MODEL, "codex_version": "0.175.0",
+    "reasoning_effort": REASONING_EFFORT, "reasoning_summary": "none", "provider_request_retries": 0,
     "provider_stream_retries": 0, "web_search": "disabled", "additional_compression": False,
     "local_slm": False, "intelligent_routing": False,
 }
@@ -74,8 +78,8 @@ def load_config(path: Path) -> dict[str, Any]:
     for key, value in EXPECTED.items():
         if canonical_bytes(config.get(key)) != canonical_bytes(value):
             raise RuntimeError(f"protocol mismatch: {key}")
-    if config.get("phase") not in {"pilot", "main"}:
-        raise RuntimeError("phase must be pilot or main")
+    if config.get("phase") not in {"pilot", "main", "exploratory"}:
+        raise RuntimeError("phase must be pilot, main or exploratory")
     count = config.get("replications")
     if type(count) is not int or count < 1:
         raise RuntimeError("replications must be a positive integer")
@@ -263,6 +267,17 @@ class Campaign:
         row = self.database.query("SELECT metadata_json FROM tasks WHERE id=?", (slot["task_id"],))[0]
         return json.loads(row["metadata_json"])["image_name"]
 
+    def ensure_image(self, image: str) -> None:
+        """Have the task image before the session starts, so a slow download never uses session time."""
+        for attempt in range(IMAGE_PULL_ATTEMPTS):
+            if subprocess.run(["docker", "image", "inspect", image], check=False, capture_output=True).returncode == 0:
+                return
+            ensure_free_disk(self.settings.data_dir, IMAGE_PULL_MIN_FREE_GIB)
+            if attempt:
+                time.sleep(IMAGE_PULL_RETRY_SECONDS)
+            subprocess.run(["docker", "pull", "-q", image], check=False)
+        raise RuntimeError(f"task image could not be pulled: {image}")
+
     def run(self) -> dict[str, Any]:
         if self.database.experiment(self.experiment_id) is None:
             raise RuntimeError("run prepare first")
@@ -274,6 +289,7 @@ class Campaign:
                 return {"status": "stopped", "sessions": sessions}
             ensure_free_disk(self.settings.data_dir, self.settings.min_free_disk_gib)
             image = self._slot_image(slot)
+            self.ensure_image(image)
             outcome = self.run_slot(slot)
             sessions += 1
             reset = self.rate_limited(outcome)

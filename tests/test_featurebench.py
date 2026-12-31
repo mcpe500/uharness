@@ -1,7 +1,9 @@
 """FeatureBench wiring with synthetic fixtures only: no FeatureBench, Docker, provider or dataset."""
 import datetime
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -375,6 +377,35 @@ class Slots(unittest.TestCase):
         self.assertEqual(second["summary"]["fail"], 2)
         attempts = self.campaign.database.query("SELECT attempt FROM sessions WHERE id!=? ORDER BY started_at", (cut[0],))
         self.assertIn(2, [a["attempt"] for a in attempts])
+
+class SecondModel(unittest.TestCase):
+    """This branch takes the cloud model from the environment and has each image ready before a session."""
+
+    def test_model_provider_and_effort_come_from_the_environment(self):
+        root = Path(__file__).resolve().parents[1]
+        code = ("from uharness.featurebench import campaign, codex\n"
+                "text = codex.render_config(campaign.TEMPLATE.read_text(encoding='utf-8'), 'http://172.17.0.1:18081/v1')\n"
+                "print(campaign.EXPECTED['provider'], campaign.EXPECTED['model'], campaign.EXPECTED['reasoning_effort'],"
+                " campaign.CATALOG)\n"
+                "assert 'model = \"other-model\"' in text and 'glm-5.3-flash' not in text\n"
+                "assert 'model_reasoning_effort = \"high\"' in text\n")
+        env = {**os.environ, "PYTHONPATH": str(root / "src"), "CLOUD_PROVIDER": "qwen", "CLOUD_MODEL": "other-model",
+               "CLOUD_REASONING_EFFORT": "high", "UHARNESS_MODEL_CATALOG": "/x/models.json"}
+        done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.split(), ["qwen", "other-model", "high", "/x/models.json"])
+
+    def test_image_is_pulled_with_retries_before_the_session(self):
+        target = campaign.Campaign.__new__(campaign.Campaign)
+        target.settings = type("S", (), {"data_dir": Path(tempfile.gettempdir())})()
+        codes = iter([1, 1, 1, 0, 0])  # missing, pull fails, missing, pull works, present
+        with patch.object(campaign, "ensure_free_disk"), patch.object(campaign.time, "sleep") as sleep, \
+                patch.object(campaign.subprocess, "run",
+                             side_effect=lambda c, **k: subprocess.CompletedProcess(c, next(codes))) as run:
+            target.ensure_image("repo/image")
+        self.assertEqual([c.args[0][1] for c in run.call_args_list], ["image", "pull", "image", "pull", "image"])
+        sleep.assert_called_once()
+
 
 class AptMirror(unittest.TestCase):
     def test_line_rewrites_only_the_aliyun_ubuntu_source(self):

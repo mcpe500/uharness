@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 
+from ..config import BASELINE_MODEL, REASONING_EFFORT
 from . import CODEX_HOME
 
 SANDBOX_MODE = "danger-full-access"
@@ -22,6 +23,8 @@ def render_config(template: str, base_url: str) -> str:
     if 'web_search = "disabled"' not in template.split("[model_providers.")[0].splitlines():
         raise RuntimeError("search must be disabled")
     config = template.replace("__UHARNESS_CODEX_SANDBOX_MODE__", SANDBOX_MODE)
+    config = _replace_once(config, 'model = "glm-5.3-flash"', f'model = "{BASELINE_MODEL}"')
+    config = _replace_once(config, 'model_reasoning_effort = "max"', f'model_reasoning_effort = "{REASONING_EFFORT}"')
     config = _replace_once(config, TEMPLATE_BASE_URL, f'base_url = "{base_url}"')
     return _replace_once(config, TEMPLATE_CATALOG, f'model_catalog_json = "{CODEX_HOME}/models.json"')
 

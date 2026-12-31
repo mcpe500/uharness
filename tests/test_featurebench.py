@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -116,6 +116,7 @@ class Slots(unittest.TestCase):
         config = campaign.load_config(PILOT)
         self.instance = config["task_ids"][0]
         self.campaign = campaign.Campaign(self.settings, {**config, "replications": 2})
+        self.campaign.ensure_image = Mock()  # no Docker here; SecondModel tests the pull itself
         self.rows = [row(self.instance)]
         self.tokens = []
 
@@ -125,6 +126,7 @@ class Slots(unittest.TestCase):
                 session = kwargs["env"]["UHARNESS_SESSION_ID"]
                 token = kwargs["env"]["UHARNESS_INTERNAL_TOKEN"]
                 self.tokens.append(token)
+                self.assertEqual(self.campaign.ensure_image.call_count, len(self.tokens))
                 self.assertTrue(kwargs["env"]["UHARNESS_FB_CODEX_TEMPLATE"].endswith("config.toml.template"))
                 self.assertEqual(command[command.index("--force-rerun") + 1], self.instance)
                 self.assertIn('CODEX_VERSION = "0.175.0"', (Path(kwargs["cwd"]) / "config.toml").read_text())

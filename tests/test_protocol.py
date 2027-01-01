@@ -415,6 +415,69 @@ class Launch(Fixture):
                 protocol.agent_compatibility("uharness-agent:0.1.0")
 
 
+class Continuation(Fixture):
+    """A run cut off by an endpoint change continues in a new experiment with only the unfinished tasks."""
+
+    def setUp(self):
+        super().setUp()
+        self.tasks = [{"id": k, "prompt": "synthetic"} for k in ("one", "two", "three")]
+        self.plan = {"experiment_id": "early", "provider_base_url": "old", "model": "m", "replications": 2,
+                     "runtime": {"commit": "a"}}
+        self.db.create_experiment("early", "main", self.plan, self.tasks, 2, "rev", "checksum", 0, "v")
+        self.mark("one", 0, "completed")
+        self.mark("one", 1, "completed")
+
+    def mark(self, task, replication, state):
+        with self.db.transaction() as connection:
+            connection.execute("UPDATE run_slots SET state=? WHERE experiment_id='early' AND task_id=? AND replication=?",
+                               (state, task, replication))
+
+    def config(self, **change):
+        continues = {"experiment_id": "early", "frozen_sha256": protocol.digest(self.plan),
+                     "completed_task_ids": ["one"], **change.pop("continues", {})}
+        return {"experiment_id": "later", "provider_base_url": "new", "model": "m", "replications": 2,
+                "continues": continues, **change}
+
+    def test_runs_only_unfinished_tasks(self):
+        remaining = protocol.continuation_tasks(self.config(), self.tasks, self.db)
+        self.assertEqual([t["id"] for t in remaining], ["two", "three"])
+        self.assertEqual(protocol.continuation_tasks({"model": "m"}, self.tasks, self.db), self.tasks)
+
+    def test_retried_slots_count_as_unfinished(self):
+        self.mark("two", 0, "retry_pending")
+        remaining = protocol.continuation_tasks(self.config(), self.tasks, self.db)
+        self.assertEqual([t["id"] for t in remaining], ["two", "three"])
+
+    def test_rejects_any_mismatch_with_the_earlier_run(self):
+        for config in (self.config(model="other"), self.config(replications=1),
+                       self.config(continues={"completed_task_ids": []}),
+                       self.config(continues={"completed_task_ids": ["one", "two"]}),
+                       self.config(continues={"completed_task_ids": ["missing", "one"]}),
+                       self.config(continues={"frozen_sha256": "0" * 64}),
+                       self.config(continues={"experiment_id": "later"}),
+                       self.config(continues={"extra": True})):
+            with self.subTest(config=config), self.assertRaises(RuntimeError):
+                protocol.continuation_tasks(config, self.tasks, self.db)
+        with self.assertRaises(RuntimeError):
+            protocol.continuation_tasks(self.config(), self.tasks[:2], self.db)
+
+    def test_rejects_partly_completed_or_running_tasks(self):
+        self.mark("two", 0, "completed")
+        with self.assertRaises(RuntimeError):
+            protocol.continuation_tasks(self.config(), self.tasks, self.db)
+        self.mark("two", 0, "running")
+        with self.assertRaises(RuntimeError):
+            protocol.continuation_tasks(self.config(), self.tasks, self.db)
+
+    def test_rejects_nothing_left(self):
+        for task in ("two", "three"):
+            self.mark(task, 0, "completed")
+            self.mark(task, 1, "completed")
+        with self.assertRaises(RuntimeError):
+            protocol.continuation_tasks(self.config(continues={"completed_task_ids": ["one", "three", "two"]}),
+                                        self.tasks, self.db)
+
+
 class Stream(httpx.AsyncByteStream):
     def __init__(self, payload, exception):
         self.payload, self.exception = payload, exception

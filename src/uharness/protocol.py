@@ -18,6 +18,15 @@ from .util import atomic_json, canonical_bytes, require_safe_component, sha256_b
 
 ROOT = Path(__file__).resolve().parents[2]
 NETWORK = "uharness-qwen-agent-internal"
+PROTOCOL_KEYS = frozenset({
+    "schema_version", "phase", "experiment_id", "benchmark", "subset", "split", "dataset_repository",
+    "dataset_revision", "dataset_split", "mode", "concurrency", "provider", "provider_base_url", "model",
+    "codex_version", "reasoning_effort", "reasoning_summary", "provider_request_retries", "provider_stream_retries",
+    "additional_compression", "local_slm", "intelligent_routing", "web_search", "provider_timeout_seconds", "evaluator",
+})
+CONFIG_EXTRAS = frozenset({"replications", "launch_requires", "task_limit", "exclude_hard_task_ids", "docker_network",
+                           "known_reference_failures", "wait_for_provider_quota", "continues"})
+CONFIG_KEYS = PROTOCOL_KEYS | CONFIG_EXTRAS
 
 
 def digest(value: Any) -> str:
@@ -41,11 +50,12 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
     }
     if settings.request_timeout_seconds != 300 or settings.codex_version != "0.175.0" or settings.bigcodebench_version != "0.2.5":
         raise RuntimeError("unexpected runtime version or timeout")
+    if set(expected) != PROTOCOL_KEYS:
+        raise RuntimeError("protocol key list out of date")
     for key, value in expected.items():
         if canonical_bytes(config.get(key)) != canonical_bytes(value):
             raise RuntimeError(f"protocol mismatch: {key}")
-    allowed = set(expected) | {"replications", "launch_requires", "task_limit", "exclude_hard_task_ids", "docker_network",
-                              "known_reference_failures", "wait_for_provider_quota"}
+    allowed = set(expected) | CONFIG_EXTRAS
     if set(config) - allowed or config.get("docker_network", NETWORK) != NETWORK:
         raise RuntimeError("unsupported configuration or network override")
     if type(config.get("wait_for_provider_quota", False)) is not bool:
@@ -79,6 +89,61 @@ def select_tasks(args: Any, config: dict[str, Any], rows: list[dict[str, Any]],
             or any(not isinstance(v, str) or not v.strip() for v in known.values())):
         raise RuntimeError("known reference failures must name selected tasks with a reason")
     return tasks
+
+
+# Settings that may differ between an interrupted experiment and its continuation.
+CONTINUATION_CHANGES = {"experiment_id", "provider_base_url", "continues"}
+
+
+def continuation_tasks(config: dict[str, Any], tasks: list[dict[str, Any]], database: Any) -> list[dict[str, Any]]:
+    """Tasks a continuation still has to run; all tasks when the experiment continues nothing.
+
+    An experiment cut off by a provider endpoint change is continued in a new experiment,
+    because the endpoint is part of the frozen plan. The continuation names the earlier
+    experiment and the tasks it completed in every replication; both are checked against the
+    database, so the two experiments together hold each selected task exactly once. Everything
+    except the endpoint must equal the earlier protocol. The earlier slots and sessions stay
+    untouched: tasks it left unfinished are run again here, and its attempts remain recorded.
+    """
+    spec = config.get("continues")
+    if spec is None:
+        return tasks
+    if not isinstance(spec, dict) or set(spec) != {"experiment_id", "frozen_sha256", "completed_task_ids"}:
+        raise RuntimeError("continues needs experiment_id, frozen_sha256 and completed_task_ids")
+    earlier_id = require_safe_component(spec["experiment_id"])
+    done = spec["completed_task_ids"]
+    ids = [t["id"] for t in tasks]
+    if (earlier_id == config.get("experiment_id") or not isinstance(done, list)
+            or any(not isinstance(t, str) for t in done) or done != sorted(set(done)) or set(done) - set(ids)):
+        raise RuntimeError("continues must name another experiment and sorted selected task IDs")
+    earlier = database.experiment(earlier_id)
+    if earlier is None or earlier["configuration_hash"] != spec["frozen_sha256"]:
+        raise RuntimeError("continued experiment or its frozen plan not found")
+    recorded = database.query("SELECT canonical_json FROM configurations WHERE hash=?", (spec["frozen_sha256"],))
+    plan = json.loads(recorded[0]["canonical_json"])
+    if digest(plan) != spec["frozen_sha256"]:
+        raise RuntimeError("continued frozen plan is corrupt")
+    for key in (set(plan) | set(config)) & (CONFIG_KEYS - CONTINUATION_CHANGES):
+        if canonical_bytes(plan.get(key)) != canonical_bytes(config.get(key)):
+            raise RuntimeError(f"continuation differs from the continued protocol at {key}")
+    slots = database.query("SELECT task_id,replication,state,configuration_hash FROM run_slots WHERE experiment_id=?",
+                           (earlier_id,))
+    replications = config["replications"]
+    if ({(s["task_id"], s["replication"]) for s in slots} != {(t, i) for t in ids for i in range(replications)}
+            or len(slots) != len(ids) * replications or any(s["configuration_hash"] != spec["frozen_sha256"] for s in slots)):
+        raise RuntimeError("continued experiment does not hold the selected tasks and replications")
+    if any(s["state"] == "running" for s in slots):
+        raise RuntimeError("continued experiment still has a running slot")
+    completed = {s["task_id"] for s in slots if s["state"] == "completed"}
+    partial = {s["task_id"] for s in slots if s["state"] != "completed"} & completed
+    if partial:
+        raise RuntimeError(f"tasks completed in only some replications cannot be continued: {sorted(partial)}")
+    if sorted(completed) != done:
+        raise RuntimeError("completed_task_ids differ from the continued experiment's completed tasks")
+    remaining = [t for t in tasks if t["id"] not in completed]
+    if not remaining:
+        raise RuntimeError("nothing left to continue")
+    return remaining
 
 
 def binding(ids: list[str], manifest: dict[str, Any], phase: str) -> dict[str, Any]:

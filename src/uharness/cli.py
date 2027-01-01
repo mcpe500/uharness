@@ -359,6 +359,10 @@ def _run_like(args: argparse.Namespace, settings: Settings) -> int:
         return int(bool(result["failed"]))
     if args.command != "freeze":
         _validate_run_authorization(args, len(rows))
+    # A continuation keeps the reference evidence of the whole selection but runs only the rest.
+    if "continues" in config:
+        tasks = protocol.continuation_tasks(config, tasks, _database(settings))
+        ids = [task["id"] for task in tasks]
     configuration = protocol.frozen_plan(args, settings, config, spec, tasks)
     fingerprint = protocol.digest(configuration)
     if args.command == "freeze":
